@@ -323,35 +323,6 @@ def health():
     return {"status": "ok", "service": "shopwise-ai"}
 
 
-@app.post("/signup", status_code=201)
-def signup(body: SignupRequest, db: sqlite3.Connection = Depends(get_db)):
-    ensure_bcrypt_safe(body.password)
-    recovery_code = new_recovery_code()
-    try:
-        db.execute(
-            "INSERT INTO users (username, password_hash, recovery_hash) VALUES (?, ?, ?)",
-            (body.username, hash_password(body.password), hash_recovery_code(recovery_code)),
-        )
-        db.commit()
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=409, detail="Username already taken")
-    # The plain code is returned this one time only; the database keeps just its hash
-    return {"message": "Account created", "recovery_code": recovery_code}
-
-
-@app.post("/login", response_model=Token)
-def login(
-    form: OAuth2PasswordRequestForm = Depends(), db: sqlite3.Connection = Depends(get_db)
-):
-    row = db.execute(
-        "SELECT password_hash FROM users WHERE username = ?", (form.username,)
-    ).fetchone()
-    # Same error for "no such user" and "wrong password" so attackers can't tell which
-    if row is None or not verify_password(form.password, row["password_hash"]):
-        raise HTTPException(status_code=401, detail="Incorrect username or password")
-    return Token(access_token=create_token(form.username))
-
-
 @app.get("/me")
 def me(user: dict = Depends(get_current_user), db: sqlite3.Connection = Depends(get_db)):
     row = db.execute(
@@ -1019,3 +990,6 @@ except ImportError:
     import shopping as project_sharing
 
 project_sharing.register(app, get_db, get_current_user, DB_PATH)
+
+import accounts
+accounts.register(app, get_db, get_current_user, create_token, DB_PATH)

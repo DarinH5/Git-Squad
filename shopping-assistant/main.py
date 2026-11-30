@@ -1,376 +1,408 @@
-#Delete or combine with on in backend folder for organization
-
-"""Shopping Assistant backend (FastAPI + SQLite).
-
-Run:   uvicorn main:app --reload          (serves http://127.0.0.1:8000)
-Docs:  http://127.0.0.1:8000/docs
-
-Env vars:
-    DB_PATH   SQLite file path           (default: shopping_assistant.db)
-    DEV_MODE  "1" = seed admin/password and return password-reset tokens in
-              the API response (no email service yet). SET TO "0" IN PRODUCTION.
 """
-import hashlib
-import hmac
+FastAPI + SQLite auth backend (JWT + bcrypt).
+
+Install:  pip install fastapi uvicorn pyjwt bcrypt python-multipart
+Run:      SECRET_KEY="long-random-string" uvicorn main:app --reload
+Docs:     http://localhost:8000/docs  (you can test signup/login here)
+"""
 import os
 import re
 import secrets
 import sqlite3
-import time
-from contextlib import asynccontextmanager, contextmanager
+import datetime as dt
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+import bcrypt
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
 
-from scoring import extract_price, extract_rating, extract_review_count, host_from_url, score_product
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me")  # set a real one!
+ALGORITHM = "HS256"
+TOKEN_MINUTES = 60
+DB_PATH = "shop.db"
 
-DB_PATH = os.getenv("DB_PATH", "shopping_assistant.db")
-DEV_MODE = os.getenv("DEV_MODE", "1") == "1"
-
-SESSION_TTL = 60 * 60 * 24 * 7   # 7 days
-RESET_TTL = 60 * 30              # 30 minutes
-PBKDF2_ITERATIONS = 200_000
-MAX_FAILED_LOGINS = 5
-LOCKOUT_WINDOW = 60 * 10         # 10 minutes
-
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+app = FastAPI(title="Shopping Assistant API")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
 
-# ---------------------------------------------------------------- database
-@contextmanager
-def db():
-    conn = sqlite3.connect(DB_PATH)
+# ---------- Database ----------
+SAMPLE_PRODUCTS = [
+    ("Waterproof Hiking Boots", "Insulated boots for cold, wet trails", "footwear", "TrailCo", 89.99, 4.5),
+    ("Trail Running Shoes", "Lightweight shoes with grippy soles", "footwear", "SprintX", 74.50, 4.3),
+    ("Leather Chelsea Boots", "Classic everyday boots", "footwear", "Urbana", 129.00, 4.1),
+    ("Insulated Winter Jacket", "Warm waterproof jacket for snow", "jackets", "NorthPeak", 159.99, 4.7),
+    ("Packable Rain Jacket", "Ultralight shell that fits in a pocket", "jackets", "TrailCo", 64.99, 4.4),
+    ("Fleece Pullover", "Soft midlayer for hiking and camping", "jackets", "NorthPeak", 49.99, 4.2),
+    ("40L Hiking Backpack", "Waterproof pack with hip belt", "backpacks", "TrailCo", 94.00, 4.6),
+    ("Daily Commuter Backpack", "Laptop sleeve and water bottle pocket", "backpacks", "Urbana", 59.95, 4.0),
+    ("Wireless Earbuds", "Noise cancelling with 24 hour case", "electronics", "SoundWave", 79.99, 4.3),
+    ("Portable Phone Charger", "10000mAh power bank, USB-C", "electronics", "VoltGo", 24.99, 4.5),
+    ("Insulated Water Bottle", "Keeps drinks cold 24 hours", "kitchen", "HydroMax", 29.95, 4.8),
+    ("Pour Over Coffee Set", "Glass dripper with reusable filter", "kitchen", "BrewCraft", 39.00, 4.4),
+]
+
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                password_hash BLOB NOT NULL,
+                recovery_hash BLOB
+            )"""
+        )
+        # Older databases were created without recovery_hash, so add it if it's missing
+        user_columns = [row[1] for row in conn.execute("PRAGMA table_info(users)")]
+        if "recovery_hash" not in user_columns:
+            conn.execute("ALTER TABLE users ADD COLUMN recovery_hash BLOB")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS products (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT,
+                category TEXT,
+                brand TEXT,
+                price REAL,
+                rating REAL,
+                image_url TEXT,
+                product_url TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                name TEXT NOT NULL
+            )"""
+        )
+        # A product can be in a project only once (composite primary key)
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS project_items (
+                project_id INTEGER NOT NULL REFERENCES projects(id),
+                product_id INTEGER NOT NULL REFERENCES products(id),
+                added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (project_id, product_id)
+            )"""
+        )
+        # Seed sample data so the UI has something to show (replace with a real dataset later)
+        if conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
+            for i, (title, desc, cat, brand, price, rating) in enumerate(SAMPLE_PRODUCTS):
+                conn.execute(
+                    "INSERT INTO products (title, description, category, brand, price, rating, image_url) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (title, desc, cat, brand, price, rating,
+                     f"https://picsum.photos/seed/shop{i}/400/300"),
+                )
+
+
+init_db()
+
+
+def get_db():
+    # check_same_thread=False because FastAPI may use different threads
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
     try:
         yield conn
-        conn.commit()
     finally:
         conn.close()
 
 
-def init_db():
-    with db() as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                password_hash TEXT NOT NULL,
-                salt          TEXT NOT NULL,
-                created_at    INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                expires_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS reset_tokens (
-                token_hash TEXT PRIMARY KEY,
-                user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                expires_at INTEGER NOT NULL
-            );
-            """
-        )
-        if DEV_MODE:
-            exists = conn.execute("SELECT 1 FROM users WHERE username = 'admin'").fetchone()
-            if not exists:
-                create_user(conn, "admin", "admin@example.com", "password")
-                print("[DEV_MODE] Seeded demo user admin / password. Disable in production.")
+# ---------- Schemas ----------
+class SignupRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=8, max_length=72)  # bcrypt limit is 72 bytes
 
 
-@asynccontextmanager
-async def lifespan(_app):
-    init_db()
-    yield
+class PasswordChange(BaseModel):
+    current_password: str = Field(max_length=72)
+    new_password: str = Field(min_length=8, max_length=72)
 
 
-app = FastAPI(title="Shopping Assistant API", lifespan=lifespan)
+class PasswordConfirm(BaseModel):
+    password: str = Field(max_length=72)
 
 
-# ---------------------------------------------------------------- security
-def hash_password(password: str, salt: Optional[bytes] = None):
-    salt = salt or os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)
-    return digest.hex(), salt.hex()
+class RecoverRequest(BaseModel):
+    username: str = Field(max_length=32)
+    recovery_code: str = Field(max_length=64)
+    new_password: str = Field(min_length=8, max_length=72)
 
 
-def verify_password(password: str, stored_hash: str, salt_hex: str) -> bool:
-    candidate, _ = hash_password(password, bytes.fromhex(salt_hex))
-    return hmac.compare_digest(candidate, stored_hash)
+class ProjectCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
 
 
-def _hash_token(token: str) -> str:
-    # Only hashes of tokens are stored, so a DB leak doesn't expose live sessions.
-    return hashlib.sha256(token.encode()).hexdigest()
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
 
 
-_failed_logins: dict = {}
+# ---------- Auth helpers ----------
+def hash_password(password: str) -> bytes:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt())
 
 
-def _check_throttle(key: str):
-    now = time.time()
-    recent = [t for t in _failed_logins.get(key, []) if now - t < LOCKOUT_WINDOW]
-    _failed_logins[key] = recent
-    if len(recent) >= MAX_FAILED_LOGINS:
-        raise HTTPException(429, "Too many failed attempts. Please try again in a few minutes.")
+def verify_password(password: str, password_hash: bytes) -> bool:
+    try:
+        return bcrypt.checkpw(password.encode(), password_hash)
+    except ValueError:  # e.g. a password longer than bcrypt's 72-byte limit
+        return False
 
 
-def _record_failure(key: str):
-    _failed_logins.setdefault(key, []).append(time.time())
+def ensure_bcrypt_safe(password: str):
+    """bcrypt only handles 72 bytes; accented or emoji characters use more than one byte each."""
+    if len(password.encode()) > 72:
+        raise HTTPException(status_code=422, detail="Password is too long")
 
 
-# ---------------------------------------------------------------- helpers
-def create_user(conn, username: str, email: str, password: str) -> int:
-    pw_hash, salt = hash_password(password)
-    cur = conn.execute(
-        "INSERT INTO users (username, email, password_hash, salt, created_at) VALUES (?, ?, ?, ?, ?)",
-        (username, email.lower(), pw_hash, salt, int(time.time())),
+# ---------- Recovery codes ----------
+# Each account gets a one-time recovery code when it is created. It's shown to the user once,
+# and only a bcrypt hash of it is stored (just like a password). A production app would email
+# a reset link instead, but this works without any email setup.
+RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I, which are easy to confuse
+
+
+def new_recovery_code() -> str:
+    raw = "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(16))  # about 80 bits of randomness
+    return "-".join(raw[i:i + 4] for i in range(0, 16, 4))  # e.g. K7QM-2XD9-HV4T-PB8R
+
+
+def normalize_code(code: str) -> str:
+    """Ignore case, dashes, and spaces so users can type the code any way they like."""
+    return re.sub(r"[^A-Za-z0-9]", "", code).upper()
+
+
+def hash_recovery_code(code: str) -> bytes:
+    return bcrypt.hashpw(normalize_code(code).encode(), bcrypt.gensalt())
+
+
+def verify_recovery_code(code: str, code_hash: bytes) -> bool:
+    try:
+        return bcrypt.checkpw(normalize_code(code).encode(), code_hash)
+    except ValueError:
+        return False
+
+
+# Used so a wrong username takes as long to reject as a wrong code (hides which usernames exist)
+DUMMY_HASH = bcrypt.hashpw(b"dummy", bcrypt.gensalt())
+
+
+def create_token(username: str) -> str:
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=TOKEN_MINUTES)
+    return jwt.encode({"sub": username, "exp": expires}, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def get_current_user(
+    token: str = Depends(oauth2_scheme), db: sqlite3.Connection = Depends(get_db)
+):
+    """Dependency: add `user = Depends(get_current_user)` to protect any route."""
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired token",
+        headers={"WWW-Authenticate": "Bearer"},
     )
-    return cur.lastrowid
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username = payload.get("sub")
+    except jwt.PyJWTError:
+        raise credentials_error
+    row = db.execute("SELECT id, username FROM users WHERE username = ?", (username,)).fetchone()
+    if row is None:
+        raise credentials_error
+    return dict(row)
 
 
-def create_session(conn, user_id: int) -> str:
-    token = secrets.token_urlsafe(32)
-    now = int(time.time())
-    conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
-    conn.execute(
-        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-        (_hash_token(token), user_id, now + SESSION_TTL),
-    )
-    return token
-
-
-def validate_password(password: str):
-    if len(password) < 8:
-        raise HTTPException(422, "Password must be at least 8 characters.")
-
-
-def current_user(authorization: Optional[str] = Header(default=None)) -> dict:
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, "Not authenticated.")
-    token_hash = _hash_token(authorization[7:].strip())
-    with db() as conn:
-        row = conn.execute(
-            """SELECT u.id, u.username, u.email, s.expires_at
-               FROM sessions s JOIN users u ON u.id = s.user_id
-               WHERE s.token_hash = ?""",
-            (token_hash,),
-        ).fetchone()
-    if not row or row["expires_at"] < time.time():
-        raise HTTPException(401, "Session expired. Please log in again.")
-    user = dict(row)
-    user["token_hash"] = token_hash
+# ---------- Routes ----------
+@app.get("/me")
+def me(user: dict = Depends(get_current_user)):
     return user
 
 
-# ---------------------------------------------------------------- schemas
-class SignupIn(BaseModel):
-    username: str = Field(max_length=64)
-    email: str = Field(max_length=254)
-    password: str = Field(max_length=128)
-
-
-class LoginIn(BaseModel):
-    username: str = Field(max_length=254)  # username or email
-    password: str = Field(max_length=128)
-
-
-class RecoverIn(BaseModel):
-    email: str = Field(max_length=254)
-
-
-class ResetIn(BaseModel):
-    token: str = Field(max_length=200)
-    new_password: str = Field(max_length=128)
-
-
-# ---------------------------------------------------------------- auth routes
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-
-@app.post("/auth/signup", status_code=201)
-def signup(body: SignupIn):
-    username, email = body.username.strip(), body.email.strip().lower()
-    if not USERNAME_RE.match(username):
-        raise HTTPException(422, "Username must be 3-30 characters: letters, numbers, . _ -")
-    if not EMAIL_RE.match(email):
-        raise HTTPException(422, "Please enter a valid email address.")
-    validate_password(body.password)
-    try:
-        with db() as conn:
-            user_id = create_user(conn, username, email, body.password)
-            token = create_session(conn, user_id)
-    except sqlite3.IntegrityError:
-        raise HTTPException(409, "That username or email is already registered.")
-    return {"token": token, "username": username}
-
-
-@app.post("/auth/login")
-def login(body: LoginIn):
-    identifier = body.username.strip()
-    key = identifier.lower()
-    _check_throttle(key)
-    with db() as conn:
-        user = conn.execute(
-            "SELECT * FROM users WHERE username = ? OR email = ?", (identifier, identifier)
-        ).fetchone()
-        if user:
-            ok = verify_password(body.password, user["password_hash"], user["salt"])
-        else:
-            hash_password(body.password)  # burn equal time so we don't reveal which accounts exist
-            ok = False
-        if not ok:
-            _record_failure(key)
-            raise HTTPException(401, "Invalid username or password.")
-        _failed_logins.pop(key, None)
-        token = create_session(conn, user["id"])
-    return {"token": token, "username": user["username"]}
-
-
-@app.post("/auth/logout")
-def logout(user: dict = Depends(current_user)):
-    with db() as conn:
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (user["token_hash"],))
-    return {"message": "Logged out."}
-
-
-@app.get("/auth/me")
-def me(user: dict = Depends(current_user)):
-    return {"username": user["username"], "email": user["email"]}
-
-
-@app.post("/auth/recover")
-def recover(body: RecoverIn):
-    """Always returns the same message so attackers can't probe which emails exist."""
-    email = body.email.strip().lower()
-    response = {"message": "If that email is registered, a reset link has been sent."}
-    with db() as conn:
-        user = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-        if user:
-            token = secrets.token_urlsafe(24)
-            conn.execute("DELETE FROM reset_tokens WHERE user_id = ?", (user["id"],))
-            conn.execute(
-                "INSERT INTO reset_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-                (_hash_token(token), user["id"], int(time.time()) + RESET_TTL),
-            )
-            # TODO: send `token` by email (SMTP / SendGrid / SES) instead of exposing it.
-            if DEV_MODE:
-                print(f"[DEV_MODE] Password reset token for {email}: {token}")
-                response["reset_token"] = token
-    return response
-
-
-@app.post("/auth/reset")
-def reset_password(body: ResetIn):
-    validate_password(body.new_password)
-    with db() as conn:
-        row = conn.execute(
-            "SELECT user_id, expires_at FROM reset_tokens WHERE token_hash = ?",
-            (_hash_token(body.token.strip()),),
-        ).fetchone()
-        if not row or row["expires_at"] < time.time():
-            raise HTTPException(400, "That reset token is invalid or has expired.")
-        pw_hash, salt = hash_password(body.new_password)
-        conn.execute(
-            "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
-            (pw_hash, salt, row["user_id"]),
-        )
-        conn.execute("DELETE FROM reset_tokens WHERE user_id = ?", (row["user_id"],))
-        conn.execute("DELETE FROM sessions WHERE user_id = ?", (row["user_id"],))  # sign out everywhere
-    return {"message": "Password updated. Please log in."}
-
-
-# ---------------------------------------------------------------- products
-_BUDGET_RE = re.compile(r"(?:under|below|less than|up to|around|max(?:imum)?(?: of)?)[^$0-9]{0,12}\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.I)
-_PRICE_RE = re.compile(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)")
-
-
-def interpret_shopping_query(query: str) -> dict:
-    """Extract lightweight shopping intent without requiring an LLM/API key."""
-    clean = " ".join(query.split())
-    match = _BUDGET_RE.search(clean)
-    budget_max = float(match.group(1).replace(",", "")) if match else None
-
-    lower = clean.lower()
-    feature_terms = [
-        "noise cancellation", "wireless", "bluetooth", "waterproof", "portable",
-        "gaming", "student", "college", "4k", "oled", "usb-c", "fast charging",
-        "lightweight", "running", "office", "travel", "budget",
-    ]
-    features = [term for term in feature_terms if term in lower]
-
-    search_query = clean
-    if budget_max is not None and "buy online" not in lower:
-        search_query += f" under ${budget_max:g}"
-    if "buy online" not in search_query.lower():
-        search_query += " buy online price"
-
-    return {
-        "original_query": clean,
-        "budget_max": budget_max,
-        "features": features,
-        "search_query": search_query,
-    }
-
-
-def fetch_results(query: str) -> list:
-    from ddgs import DDGS
-
-    return DDGS().text(query, safesearch="moderate", max_results=10)
-
-
-def _passes_budget(product: dict, budget_max: float | None) -> bool:
-    if budget_max is None:
-        return True
-    price = product.get("signals", {}).get("price")
-    # Keep products with no visible price; the score can still be useful and
-    # the user can verify the live price on the retailer page.
-    return price is None or price <= budget_max
-
-
-@app.get("/products/search")
-def search_products(
-    q: str = Query(..., min_length=2, max_length=100),
-    min_score: int = Query(0, ge=0, le=100),
-    user: dict = Depends(current_user),
+# Change password while logged in. Needs the current password, so a stolen session can't lock you out.
+# Returns 400 (not 401) for a wrong password, because the frontend treats 401 as "token expired".
+@app.post("/me/password")
+def change_password(
+    body: PasswordChange,
+    user: dict = Depends(get_current_user),
+    db: sqlite3.Connection = Depends(get_db),
 ):
-    intent = interpret_shopping_query(q.strip())
-    try:
-        raw = fetch_results(intent["search_query"])
-    except Exception:
-        raise HTTPException(502, "Product search is unavailable right now. Please try again.")
+    ensure_bcrypt_safe(body.new_password)
+    row = db.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+    if not verify_password(body.current_password, row["password_hash"]):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    db.execute(
+        "UPDATE users SET password_hash = ? WHERE id = ?",
+        (hash_password(body.new_password), user["id"]),
+    )
+    db.commit()
+    return {"message": "Password changed"}
 
-    products = []
-    for item in raw or []:
-        url = item.get("href", "")
-        if not url.lower().startswith(("http://", "https://")):
+
+# Make a fresh recovery code (also how accounts created before this feature get their first one).
+# The old code stops working.
+@app.post("/me/recovery-code")
+def regenerate_recovery_code(
+    body: PasswordConfirm,
+    user: dict = Depends(get_current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    row = db.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+    if not verify_password(body.password, row["password_hash"]):
+        raise HTTPException(status_code=400, detail="Password is incorrect")
+    code = new_recovery_code()
+    db.execute("UPDATE users SET recovery_hash = ? WHERE id = ?", (hash_recovery_code(code), user["id"]))
+    db.commit()
+    return {"recovery_code": code}
+
+
+# Forgot-password reset: no login needed, the recovery code proves who you are.
+# The code is single use. A new one is issued after every successful reset.
+@app.post("/recover")
+def recover_password(body: RecoverRequest, db: sqlite3.Connection = Depends(get_db)):
+    ensure_bcrypt_safe(body.new_password)
+    row = db.execute(
+        "SELECT id, recovery_hash FROM users WHERE username = ?", (body.username,)
+    ).fetchone()
+    stored = row["recovery_hash"] if row and row["recovery_hash"] else DUMMY_HASH
+    code_ok = verify_recovery_code(body.recovery_code, stored)
+    # One generic message for unknown user, no code on file, and wrong code
+    if row is None or not row["recovery_hash"] or not code_ok:
+        raise HTTPException(status_code=400, detail="Invalid username or recovery code")
+    new_code = new_recovery_code()
+    db.execute(
+        "UPDATE users SET password_hash = ?, recovery_hash = ? WHERE id = ?",
+        (hash_password(body.new_password), hash_recovery_code(new_code), row["id"]),
+    )
+    db.commit()
+    return {"message": "Password reset", "recovery_code": new_code}
+
+
+# ---------- Search helpers ----------
+# Words that carry no meaning for matching ("show me boots" -> "boots")
+FILLER_WORDS = {
+    "a", "an", "the", "i", "me", "my", "some", "any", "show", "find", "get", "want", "need",
+    "looking", "look", "for", "please", "something", "anything", "item", "items", "product",
+    "products", "price", "priced", "cost", "costs", "costing", "dollar", "dollars", "bucks",
+}
+_NUM = r"\$?\s*(\d+(?:,\d{3})*(?:\.\d+)?)(?![A-Za-z])"  # a number, optional $, but not "40L"
+
+
+def _num(text):
+    return float(text.replace(",", ""))
+
+
+def parse_search(q: str):
+    """Split a search like 'boots under $100' into (words, shown_words, min_price, max_price).
+    words are used for matching (plurals trimmed); shown_words are as the user typed them.
+
+    Understands: under/below/less than/up to/max, over/above/more than/at least/min,
+    'between 50 and 80', '$50-$80', 'around $60', a bare '$60' or '60 dollars', and a query
+    that is only a number. Numbers without a $ or keyword (like '40L backpack') stay as text.
+    """
+    text, lo, hi = q, None, None
+
+    def take(pattern):
+        """Find a pattern, remove it from text, and return the match (or None)."""
+        nonlocal text
+        m = re.search(pattern, text, re.I)
+        if m:
+            text = text[:m.start()] + " " + text[m.end():]
+        return m
+
+    m = take(rf"\bbetween\s+{_NUM}\s*(?:and|to|-)\s*{_NUM}") or take(
+        r"\$\s*(\d+(?:\.\d+)?)\s*(?:-|to)\s*\$?\s*(\d+(?:\.\d+)?)"
+    )
+    if m:
+        lo, hi = sorted((_num(m.group(1)), _num(m.group(2))))
+
+    m = take(rf"(?:\b(?:under|below|less than|cheaper than|up to|within|at most|max(?:imum)?)|<=?)\s*{_NUM}")
+    if m:
+        hi = _num(m.group(1))
+    m = take(rf"(?:\b(?:over|above|more than|at least|min(?:imum)?)|>=?)\s*{_NUM}")
+    if m:
+        lo = _num(m.group(1))
+
+    if lo is None and hi is None:  # "around $60", "$60", "60 dollars", or just "60"
+        m = (
+            take(rf"(?:\b(?:around|about|near|roughly|approximately)|~)\s*{_NUM}")
+            or take(r"\$\s*(\d+(?:,\d{3})*(?:\.\d+)?)")
+            or take(r"\b(\d+(?:\.\d+)?)\s*(?:dollars?|bucks)\b")
+            or (re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", text) and take(r"(\d+(?:\.\d+)?)"))
+        )
+        if m:
+            target = _num(m.group(1))
+            lo, hi = round(target * 0.75, 2), round(target * 1.25, 2)
+
+    words, shown = [], []
+    for w in re.findall(r"[A-Za-z0-9']+", text):
+        if w.lower() in FILLER_WORDS:
             continue
-        title = item.get("title") or "Shopping result"
-        body = item.get("body") or ""
-        scored = score_product(title, url, body)
-        product = {
-            "title": title,
-            "url": url,
-            "description": body,
-            "retailer": host_from_url(url),
-            "price": extract_price(f"{title} {body}"),
-            "rating": extract_rating(f"{title} {body}"),
-            "review_count": extract_review_count(f"{title} {body}"),
-            **scored,
-        }
-        if product["score"] >= min_score and _passes_budget(product, intent["budget_max"]):
-            products.append(product)
+        shown.append(w)
+        if len(w) > 3 and w.lower().endswith("s"):  # crude plural handling: boots -> boot
+            w = w[:-1]
+        words.append(w)
+    return words, shown, lo, hi
 
-    products.sort(key=lambda p: p["score"], reverse=True)
+
+def search_products(db, q="", min_price=None, max_price=None, category=None, limit=12):
+    """The one place that searches the products table. Used by /search and by the AI agent."""
+    words, shown, parsed_lo, parsed_hi = parse_search(q)
+    # Explicit parameters (from the Browse page filters) win over prices typed in the text
+    lo = min_price if min_price is not None else parsed_lo
+    hi = max_price if max_price is not None else parsed_hi
+
+    sql = "SELECT * FROM products WHERE 1=1"
+    args = []
+    # Every word must appear somewhere (title, description, category, brand)
+    for word in words:
+        like = f"%{word}%"
+        sql += " AND (title LIKE ? OR description LIKE ? OR category LIKE ? OR brand LIKE ?)"
+        args += [like, like, like, like]
+    if lo is not None:
+        sql += " AND price >= ?"
+        args.append(lo)
+    if hi is not None:
+        sql += " AND price <= ?"
+        args.append(hi)
+    if category:
+        sql += " AND category = ?"
+        args.append(category)
+    sql += " ORDER BY rating DESC LIMIT ?"
+    args.append(min(limit, 50))
+    rows = db.execute(sql, args).fetchall()
     return {
-        "query": intent["original_query"],
-        "intent": intent,
-        "count": len(products),
-        "products": products,
+        "query": q,
+        "applied": {"text": " ".join(shown), "min_price": lo, "max_price": hi},
+        "results": [dict(r) for r in rows],
     }
+
+
+@app.get("/search")
+def search(
+    q: str = "",
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    category: Optional[str] = None,
+    limit: int = 12,
+    user: dict = Depends(get_current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return search_products(db, q, min_price, max_price, category, limit)
+
+
+@app.get("/categories")
+def categories(user: dict = Depends(get_current_user), db: sqlite3.Connection = Depends(get_db)):
+    rows = db.execute("SELECT DISTINCT category FROM products ORDER BY category").fetchall()
+    return [r["category"] for r in rows]
+
+
+# ---------- Accounts (Google sign-in, #tags, email codes) and project sharing ----------
+import accounts
+import sharing
+
+accounts.register(app, get_db, get_current_user, create_token, DB_PATH)
+sharing.register(app, get_db, get_current_user, DB_PATH)

@@ -47,6 +47,13 @@ def init_tables(db_path):
         columns = [row[1] for row in conn.execute("PRAGMA table_info(project_items)")]
         if "added_by" not in columns:
             conn.execute("ALTER TABLE project_items ADD COLUMN added_by INTEGER REFERENCES users(id)")
+        # Checklist: who said "I'll buy this" and who actually bought it, and when
+        for column in ("claimed_by", "purchased_by"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE project_items ADD COLUMN {column} INTEGER REFERENCES users(id)")
+        for column in ("claimed_at", "purchased_at"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE project_items ADD COLUMN {column} TEXT")
 
 
 def get_access(db, project_id, user_id):
@@ -79,6 +86,29 @@ def need(role, allowed):
         raise HTTPException(status_code=403, detail="You don't have permission to do that")
 
 
+def item_state(db, project_id, product_id):
+    """The claim/purchase columns of one item in a project, or 404 if it isn't there."""
+    row = db.execute(
+        "SELECT claimed_by, purchased_by FROM project_items WHERE project_id = ? AND product_id = ?",
+        (project_id, product_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="That item isn't in this project")
+    return row
+
+
+def name_of(db, user_id):
+    row = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row["username"] if row else "someone"
+
+
+def status_of(row):
+    """available -> claimed ("I'll buy this") -> bought"""
+    if row["purchased_by"]:
+        return "bought"
+    return "claimed" if row["claimed_by"] else "available"
+
+
 def register(app, get_db, get_current_user, db_path):
     init_tables(db_path)
 
@@ -103,6 +133,8 @@ def register(app, get_db, get_current_user, db_path):
         rows = db.execute(
             "SELECT p.id, p.name, u.username AS owner, (p.user_id = ?) AS is_owner, "
             "COUNT(pi.product_id) AS item_count, COALESCE(SUM(pr.price), 0) AS total_price, "
+            "COALESCE(SUM(CASE WHEN pi.purchased_by IS NOT NULL THEN 1 ELSE 0 END), 0) AS bought_count, "
+            "COALESCE(SUM(CASE WHEN pi.purchased_by IS NOT NULL THEN pr.price ELSE 0 END), 0) AS spent, "
             "(SELECT COUNT(*) FROM project_members m WHERE m.project_id = p.id AND m.status = 'accepted') "
             "AS shared_with "
             "FROM projects p JOIN users u ON u.id = p.user_id "
@@ -132,6 +164,7 @@ def register(app, get_db, get_current_user, db_path):
         for p in projects:
             p["is_owner"] = bool(p["is_owner"])
             p["total_price"] = round(p["total_price"], 2)
+            p["spent"] = round(p["spent"], 2)
             p["thumbnails"] = images.get(p["id"], [])[:4]
         return projects
 
@@ -158,18 +191,34 @@ def register(app, get_db, get_current_user, db_path):
     ):
         project, role = get_access(db, project_id, user["id"])
         rows = db.execute(
-            "SELECT p.*, u.username AS added_by FROM project_items pi "
-            "JOIN products p ON p.id = pi.product_id "
+            "SELECT p.*, u.username AS added_by, cu.username AS claimed_by, pu.username AS purchased_by, "
+            "pi.claimed_at, pi.purchased_at "
+            "FROM project_items pi JOIN products p ON p.id = pi.product_id "
             "LEFT JOIN users u ON u.id = pi.added_by "
+            "LEFT JOIN users cu ON cu.id = pi.claimed_by "
+            "LEFT JOIN users pu ON pu.id = pi.purchased_by "
             "WHERE pi.project_id = ? ORDER BY pi.added_at DESC, pi.rowid DESC",
             (project_id,),
         ).fetchall()
+        items = []
+        for r in rows:
+            item = dict(r)
+            item["status"] = status_of(item)
+            items.append(item)
+        bought = [i for i in items if i["status"] == "bought"]
+        spent = round(sum(i["price"] or 0 for i in bought), 2)
+        total = round(sum(i["price"] or 0 for i in items), 2)
         return {
             "project": {
                 "id": project["id"], "name": project["name"],
                 "owner": project["owner_username"], "role": role,
             },
-            "results": [dict(r) for r in rows],
+            "summary": {
+                "item_count": len(items), "bought_count": len(bought),
+                "claimed_count": sum(1 for i in items if i["status"] == "claimed"),
+                "spent": spent, "total": total, "remaining": round(total - spent, 2),
+            },
+            "results": items,
         }
 
     @app.post("/projects/{project_id}/items", status_code=201)
@@ -199,11 +248,116 @@ def register(app, get_db, get_current_user, db_path):
     ):
         _, role = get_access(db, project_id, user["id"])
         need(role, ("owner", "editor"))
+        row = db.execute(
+            "SELECT claimed_by, purchased_by FROM project_items WHERE project_id = ? AND product_id = ?",
+            (project_id, product_id),
+        ).fetchone()
+        if row is not None:
+            if row["purchased_by"]:
+                raise HTTPException(status_code=409, detail="This item is marked as bought. Undo the purchase first.")
+            if row["claimed_by"] not in (None, user["id"]) and role != "owner":
+                raise HTTPException(status_code=409, detail=f"{name_of(db, row['claimed_by'])} is buying this item.")
         db.execute(
             "DELETE FROM project_items WHERE project_id = ? AND product_id = ?", (project_id, product_id)
         )
         db.commit()
         return {"message": "Removed"}
+
+    # ---------- Checklist: "I'll buy this" and "I bought it" ----------
+    # Each change is ONE database statement with its condition inside it, so if two people click at the
+    # same moment the database lets only one of them win. The other gets a 409 and a message.
+    @app.post("/projects/{project_id}/items/{product_id}/claim")
+    def claim_item(
+        project_id: int,
+        product_id: int,
+        user: dict = Depends(get_current_user),
+        db: sqlite3.Connection = Depends(get_db),
+    ):
+        _, role = get_access(db, project_id, user["id"])
+        need(role, ("owner", "editor"))
+        cur = db.execute(
+            "UPDATE project_items SET claimed_by = ?, claimed_at = CURRENT_TIMESTAMP "
+            "WHERE project_id = ? AND product_id = ? AND claimed_by IS NULL AND purchased_by IS NULL",
+            (user["id"], project_id, product_id),
+        )
+        db.commit()
+        if cur.rowcount == 0:
+            row = item_state(db, project_id, product_id)  # 404 if it isn't in the project
+            if row["purchased_by"]:
+                raise HTTPException(status_code=409, detail=f"Already bought by {name_of(db, row['purchased_by'])}.")
+            if row["claimed_by"] == user["id"]:
+                return {"message": "You're already buying this"}
+            raise HTTPException(status_code=409, detail=f"{name_of(db, row['claimed_by'])} is already buying this.")
+        return {"message": "Claimed"}
+
+    @app.delete("/projects/{project_id}/items/{product_id}/claim")
+    def release_item(
+        project_id: int,
+        product_id: int,
+        user: dict = Depends(get_current_user),
+        db: sqlite3.Connection = Depends(get_db),
+    ):
+        _, role = get_access(db, project_id, user["id"])
+        row = item_state(db, project_id, product_id)
+        if row["purchased_by"]:
+            raise HTTPException(status_code=409, detail="This item is marked as bought. Undo the purchase first.")
+        if row["claimed_by"] is None:
+            return {"message": "Nobody had claimed it"}
+        # Only the person who claimed it, or the project owner, can let it go
+        if row["claimed_by"] != user["id"] and role != "owner":
+            raise HTTPException(status_code=403, detail="Only the person buying this item or the owner can release it.")
+        db.execute(
+            "UPDATE project_items SET claimed_by = NULL, claimed_at = NULL "
+            "WHERE project_id = ? AND product_id = ? AND purchased_by IS NULL",
+            (project_id, product_id),
+        )
+        db.commit()
+        return {"message": "Released"}
+
+    @app.post("/projects/{project_id}/items/{product_id}/purchase")
+    def mark_bought(
+        project_id: int,
+        product_id: int,
+        user: dict = Depends(get_current_user),
+        db: sqlite3.Connection = Depends(get_db),
+    ):
+        """Mark an item as bought. Allowed for whoever claimed it, or for anyone if nobody has (it claims it too)."""
+        _, role = get_access(db, project_id, user["id"])
+        need(role, ("owner", "editor"))
+        cur = db.execute(
+            "UPDATE project_items SET claimed_by = COALESCE(claimed_by, ?), claimed_at = COALESCE(claimed_at, CURRENT_TIMESTAMP), "
+            "purchased_by = ?, purchased_at = CURRENT_TIMESTAMP "
+            "WHERE project_id = ? AND product_id = ? AND purchased_by IS NULL AND (claimed_by IS NULL OR claimed_by = ?)",
+            (user["id"], user["id"], project_id, product_id, user["id"]),
+        )
+        db.commit()
+        if cur.rowcount == 0:
+            row = item_state(db, project_id, product_id)
+            if row["purchased_by"]:
+                raise HTTPException(status_code=409, detail=f"Already bought by {name_of(db, row['purchased_by'])}.")
+            raise HTTPException(status_code=409, detail=f"{name_of(db, row['claimed_by'])} is buying this item.")
+        return {"message": "Marked as bought"}
+
+    @app.delete("/projects/{project_id}/items/{product_id}/purchase")
+    def undo_purchase(
+        project_id: int,
+        product_id: int,
+        user: dict = Depends(get_current_user),
+        db: sqlite3.Connection = Depends(get_db),
+    ):
+        """Take back a purchase (a mistake, or a return). The item goes back to 'claimed' by the same person."""
+        _, role = get_access(db, project_id, user["id"])
+        row = item_state(db, project_id, product_id)
+        if row["purchased_by"] is None:
+            return {"message": "It wasn't marked as bought"}
+        if row["purchased_by"] != user["id"] and role != "owner":
+            raise HTTPException(status_code=403, detail="Only the person who bought this or the owner can undo it.")
+        db.execute(
+            "UPDATE project_items SET purchased_by = NULL, purchased_at = NULL WHERE project_id = ? AND product_id = ?",
+            (project_id, product_id),
+        )
+        db.commit()
+        return {"message": "Purchase undone"}
 
     # ---------- Members and invitations ----------
     @app.get("/projects/{project_id}/members")
@@ -231,9 +385,14 @@ def register(app, get_db, get_current_user, db_path):
     ):
         _, role = get_access(db, project_id, user["id"])
         need(role, ("owner",))
-        invitee = db.execute("SELECT id FROM users WHERE username = ?", (body.username.strip(),)).fetchone()
+        invitee = db.execute(
+            "SELECT id FROM users WHERE username = ? COLLATE NOCASE", (body.username.strip(),)
+        ).fetchone()
         if invitee is None:
-            raise HTTPException(status_code=404, detail="No user with that username")
+            raise HTTPException(
+                status_code=404,
+                detail="No user with that username. Include their tag, like Alex#1234.",
+            )
         if invitee["id"] == user["id"]:
             raise HTTPException(status_code=400, detail="You can't invite yourself")
         existing = db.execute(
@@ -260,9 +419,9 @@ def register(app, get_db, get_current_user, db_path):
     ):
         """The owner can remove anyone (or cancel an invite). A member can remove only themselves (leave)."""
         _, role = get_access(db, project_id, user["id"])
-        if role != "owner" and username != user["username"]:
+        if role != "owner" and username.lower() != user["username"].lower():
             raise HTTPException(status_code=403, detail="You don't have permission to do that")
-        target = db.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        target = db.execute("SELECT id FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone()
         if target is None:
             raise HTTPException(status_code=404, detail="Member not found")
         cur = db.execute(
