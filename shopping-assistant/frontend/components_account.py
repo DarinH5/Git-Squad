@@ -8,10 +8,10 @@ GOOGLE_BUTTON_CSS = """
 <style>
 a.google-btn {
     display: block; text-align: center; padding: 0.55rem 1rem; margin: 0.25rem 0 0.75rem 0;
-    border: 1px solid #747775; border-radius: 8px; background: #ffffff;
-    color: #1f1f1f !important; font-weight: 500; text-decoration: none !important;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+    color: var(--text) !important; font-weight: 500; text-decoration: none !important;
 }
-a.google-btn:hover { background: #f2f2f2; }
+a.google-btn:hover { background: var(--background); }
 </style>
 """
 

@@ -359,8 +359,8 @@ def create_user(db, name, email, password, google_sub):
             continue
         try:
             cur = db.execute(
-                "INSERT INTO users (username, password_hash, email, email_verified, has_password) "
-                "VALUES (?, ?, ?, 1, ?)",
+                "INSERT INTO users (username, password_hash, email, email_verified, has_password, theme) "
+                "VALUES (?, ?, ?, 1, ?, 'Cream')",
                 (handle, password_hash, email, 1 if password else 0),
             )
             db.execute(

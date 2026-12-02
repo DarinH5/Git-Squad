@@ -56,7 +56,10 @@ def login(username, password):
 
 
 def logout():
-    for key in ("token", "username", "messages", "recovery_to_show", "open_project"):
+    for key in (
+        "token", "username", "messages", "recovery_to_show", "open_project",
+        "app_theme", "saved_theme", "theme_selector", "theme_user",
+    ):
         st.session_state.pop(key, None)
     st.session_state.logged_in = False
 

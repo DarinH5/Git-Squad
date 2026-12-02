@@ -114,7 +114,7 @@ def init_db():
             "interests": "TEXT NOT NULL DEFAULT ''",
             "preferred_retailers": "TEXT NOT NULL DEFAULT '[]'",
             "profile_notes": "TEXT NOT NULL DEFAULT ''",
-            "theme": "TEXT NOT NULL DEFAULT 'Dark'",
+            "theme": "TEXT NOT NULL DEFAULT 'Cream'",
         }
         for column, definition in profile_columns.items():
             if column not in user_columns:
@@ -239,7 +239,7 @@ class ProfileUpdate(BaseModel):
     interests: Optional[str] = Field(default=None, max_length=500)
     preferred_retailers: Optional[list[str]] = Field(default=None, max_length=30)
     profile_notes: Optional[str] = Field(default=None, max_length=500)
-    theme: Optional[str] = Field(default=None, pattern="^(Light|Dark|UT Knoxville)$")
+    theme: Optional[str] = Field(default=None, pattern="^(Cream|Light|Dark|UT Knoxville)$")
 
 
 # ---------- Auth helpers ----------

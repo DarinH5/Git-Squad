@@ -4,64 +4,173 @@ import api
 from components_project import project_item_controls
 
 
-# Theme options shown in the settings menu. "UT Knoxville" = Tennessee Orange,
-# White and Smokey Grey.
-THEMES = ["Light", "Dark", "UT Knoxville"]
+# Keep the theme identifiers stable so existing profile preferences remain valid.
+THEMES = ["Cream", "Light", "Dark", "UT Knoxville"]
 
-UT_ORANGE = "#FF8200"
-UT_LIGHT_ORANGE = "#FFB347"
-UT_LIGHT_GREY = "#F2F2F2"
-UT_WHITE = "#FFFFFF"
+THEME_PALETTES = {
+    "Cream": {
+        "scheme": "light",
+        "background": "#F5F0E8",
+        "surface": "#E8DFD2",
+        "sidebar": "#F5F0E8",
+        "text": "#342D29",
+        "muted": "#51443D",
+        "border": "#D5C9B9",
+        "accent": "#765546",
+        "accent_text": "#FFFFFF",
+        "link": "#765546",
+        "secondary": "#87A96B",
+    },
+    "Dark": {
+        "scheme": "dark",
+        "background": "#0E1117",
+        "surface": "#161B22",
+        "sidebar": "#11161D",
+        "text": "#F0F3F6",
+        "muted": "#B4BFCC",
+        "border": "#303A46",
+        "accent": "#8BA4FF",
+        "accent_text": "#101522",
+        "link": "#B7C7FF",
+        "secondary": "#6FAF91",
+    },
+    "Light": {
+        "scheme": "light",
+        "background": "#F4F6F9",
+        "surface": "#FFFFFF",
+        "sidebar": "#FFFFFF",
+        "text": "#17212F",
+        "muted": "#4D5B6B",
+        "border": "#D6DEE8",
+        "accent": "#315EA8",
+        "accent_text": "#FFFFFF",
+        "link": "#174B91",
+        "secondary": "#7189AC",
+    },
+    "UT Knoxville": {
+        "scheme": "light",
+        "background": "#F5F3EF",
+        "surface": "#FFFFFF",
+        "sidebar": "#E6E6E6",
+        "text": "#242424",
+        "muted": "#555555",
+        "border": "#D6D1CA",
+        "accent": "#FF8200",
+        "accent_text": "#1B1B1B",
+        "link": "#984800",
+        "secondary": "#666666",
+    },
+}
 
-DARK_CSS = """
-<style>
-:root { --accent: #8b9cf7; }
-.stApp { background: #0b1020; color: #e8ecf8; }
-[data-testid="stSidebar"] { background: #10182b; border-right: 1px solid #26314b; }
-h1,h2,h3 { color: #f4f6ff !important; letter-spacing: -0.025em; }
-p, label, .stMarkdown { color: #d5dcef; }
-[data-testid="stMetric"] { background: #151f35; border: 1px solid #2b3857; padding: 14px; border-radius: 14px; }
-div[data-testid="stVerticalBlockBorderWrapper"] { border-color: #2b3857 !important; border-radius: 16px; }
-.stButton > button, .stFormSubmitButton > button { border-radius: 10px; border: 1px solid #3c4c73; }
-.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] { background: #6578e8; color: white; border: 0; }
-[data-testid="stChatMessage"] { background: #121b30; border: 1px solid #25324e; border-radius: 16px; }
-</style>
+THEME_CSS = """
+:root, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {
+    --background-color: var(--background) !important;
+    --secondary-background-color: var(--surface) !important;
+    --text-color: var(--text) !important;
+    --primary-color: var(--accent) !important;
+}
+/* Reset Streamlit's configured colors everywhere before painting theme surfaces. */
+*, *::before, *::after {
+    background-color: transparent !important;
+    color: var(--text) !important;
+    border-color: var(--border) !important;
+}
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+    background: var(--background) !important;
+    color: var(--text) !important;
+}
+[data-testid="stHeader"], [data-testid="stToolbar"] { background-color: var(--background) !important; }
+[data-testid="stSidebar"], [data-testid="stSidebarContent"] {
+    background: var(--sidebar) !important;
+    border-right: 1px solid var(--border);
+    color: var(--text) !important;
+}
+[data-testid="stMetric"], [data-testid="stExpander"],
+[data-testid="stVerticalBlockBorderWrapper"], [data-testid="stChatMessage"],
+[data-testid="stAlert"], [data-testid="stTable"], [data-testid="stDataFrame"],
+pre, code, table {
+    background: var(--surface) !important;
+    border-color: var(--border) !important;
+}
+[data-testid="stMetric"] { border: 1px solid var(--border) !important; padding: 14px; border-radius: 14px; }
+[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 14px; }
+[data-testid="stChatMessage"] { border: 1px solid var(--border) !important; border-radius: 16px; }
+[data-baseweb="popover"], [data-baseweb="menu"], [role="listbox"] {
+    background: var(--surface) !important;
+    color: var(--text) !important;
+}
+[data-baseweb="popover"] *, [data-baseweb="menu"] *, [role="listbox"] * { color: var(--text) !important; }
+[role="option"]:hover { background: var(--background) !important; }
+input:not([type="checkbox"]):not([type="radio"]), textarea, select,
+[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {
+    background-color: var(--surface) !important;
+    color: var(--text) !important;
+}
+input::placeholder, textarea::placeholder { color: var(--muted) !important; opacity: 1; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent) !important; }
+option { background: var(--surface) !important; color: var(--text) !important; }
+a, [data-testid="stMarkdownContainer"] a { color: var(--link) !important; }
+.stApp h1, .stApp h2, .stApp h3, .stApp h4 { letter-spacing: -0.02em; }
+.stApp p, .stApp li, .stApp label, [data-testid="stCaptionContainer"],
+[data-testid="stCaptionContainer"] *, [data-testid="stMetricLabel"] {
+    color: var(--muted) !important;
+}
+.stButton > button, .stFormSubmitButton > button {
+    color: var(--text) !important;
+    background: var(--surface) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 10px;
+}
+.stButton > button:hover, .stFormSubmitButton > button:hover {
+    border-color: var(--accent) !important;
+    color: var(--text) !important;
+}
+.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
+    background: var(--accent) !important;
+    color: var(--accent_text) !important;
+    border: 1px solid var(--accent) !important;
+}
+.stButton > button[kind="primary"] *, .stFormSubmitButton > button[kind="primary"] * {
+    color: var(--accent_text) !important;
+}
+.stTabs [role="tab"][aria-selected="true"] { border-color: var(--accent) !important; }
+.stButton > button:focus-visible, .stFormSubmitButton > button:focus-visible,
+input:focus, textarea:focus { outline: 2px solid var(--accent) !important; outline-offset: 2px; }
+[role="progressbar"] { background-color: var(--surface) !important; }
+[role="progressbar"] > div { background-color: var(--secondary) !important; }
 """
-
-LIGHT_CSS = """
-<style>
-.stApp { background: #f5f7fc; color: #182238; }
-[data-testid="stSidebar"] { background: #ffffff; border-right: 1px solid #e4e9f2; }
-h1,h2,h3 { color: #182238 !important; letter-spacing: -0.025em; }
-p,label { color: #3c4961; }
-[data-testid="stMetric"] { background: white; border: 1px solid #e4e9f2; padding: 14px; border-radius: 14px; }
-div[data-testid="stVerticalBlockBorderWrapper"] { border-color: #e1e7f0 !important; border-radius: 16px; }
-.stButton > button, .stFormSubmitButton > button { border-radius: 10px; }
-[data-testid="stChatMessage"] { background: white; border: 1px solid #e4e9f2; border-radius: 16px; }
-</style>
-"""
-
-UT_CSS = """
-<style>
-.stApp { background: #fffaf4; color: #262626; }
-[data-testid="stSidebar"] { background: #ffffff; border-right: 1px solid #f0dfce; }
-h1,h2,h3 { color: #252525 !important; letter-spacing: -0.025em; }
-[data-testid="stMetric"] { background: white; border: 1px solid #f0dfce; padding: 14px; border-radius: 14px; }
-div[data-testid="stVerticalBlockBorderWrapper"] { border-color: #f0dfce !important; border-radius: 16px; }
-.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] { background: #ff8200; color: white; border: 0; }
-[data-testid="stChatMessage"] { background: white; border: 1px solid #f0dfce; border-radius: 16px; }
-</style>
-"""
-
-THEME_CSS = {"Light": LIGHT_CSS, "Dark": DARK_CSS, "UT Knoxville": UT_CSS}
 
 
 def _ensure_theme():
     # Initialize valid saved and currently previewed theme values.
     if st.session_state.get("app_theme") not in THEMES:
-        st.session_state.app_theme = "Dark"
+        st.session_state.app_theme = "Cream"
     if st.session_state.get("saved_theme") not in THEMES:
         st.session_state.saved_theme = st.session_state.app_theme
+
+
+def load_profile_theme():
+    """Load a user's saved theme once after sign-in."""
+    username = st.session_state.get("username")
+    if not st.session_state.get("logged_in") or not username:
+        return
+    if st.session_state.get("theme_user") == username:
+        return
+
+    try:
+        response = api.get_profile()
+    except RuntimeError as exc:
+        st.warning(f"Could not load your saved theme: {exc}")
+    else:
+        if response.ok:
+            theme = response.json().get("theme")
+            if theme in THEMES:
+                st.session_state.app_theme = theme
+                st.session_state.saved_theme = theme
+                st.session_state.theme_selector = theme
+        else:
+            st.warning(f"Could not load your saved theme ({response.status_code}).")
+    st.session_state.theme_user = username
 
 
 def _preview_theme():
@@ -136,7 +245,23 @@ def settings_menu():
 def apply_theme():
     # Inject the CSS for the current theme into the Streamlit page.
     _ensure_theme()
-    st.markdown(THEME_CSS[st.session_state.app_theme], unsafe_allow_html=True)
+    palette = THEME_PALETTES[st.session_state.app_theme]
+    variables = [
+        f"color-scheme: {palette['scheme']};",
+        f"--background-color: {palette['background']} !important;",
+        f"--secondary-background-color: {palette['surface']} !important;",
+        f"--text-color: {palette['text']} !important;",
+        f"--primary-color: {palette['accent']} !important;",
+    ]
+    variables.extend(
+        f"--{name}: {value};"
+        for name, value in palette.items()
+        if name != "scheme"
+    )
+    st.markdown(
+        f"<style>:root {{ {' '.join(variables)} }}{THEME_CSS}</style>",
+        unsafe_allow_html=True,
+    )
     
 
 

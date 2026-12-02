@@ -1,7 +1,7 @@
 import streamlit as st
 
 import api
-from components import show_recovery_code
+from components import THEMES, show_recovery_code
 
 st.title("Your profile")
 st.caption("Your shopping preferences help the recommendation agents find products that fit you.")
@@ -14,8 +14,8 @@ profile = response.json()
 
 with st.form("shopping_profile"):
     st.subheader("About you")
-    theme = st.selectbox("App theme", ["Dark", "Light", "UT Knoxville"],
-                         index=["Dark", "Light", "UT Knoxville"].index(profile.get("theme", "Dark")))
+    theme = st.selectbox("App theme", THEMES,
+                         index=THEMES.index(profile.get("theme", "Cream")))
     display_name = st.text_input("Display name", value=profile.get("display_name") or "")
     interests = st.text_area("Interests and shopping needs", value=profile.get("interests") or "",
                              placeholder="e.g. college student, hiking, gaming, home office")
@@ -58,6 +58,10 @@ if saved:
             profile_notes=profile_notes,
         )
         if updated.ok:
+            st.session_state.app_theme = theme
+            st.session_state.saved_theme = theme
+            st.session_state.theme_selector = theme
+            st.session_state.theme_user = st.session_state.get("username")
             st.success("Your shopping profile has been saved. New recommendations will use these preferences.")
             st.rerun()
         else:
