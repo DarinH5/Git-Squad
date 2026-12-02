@@ -1,6 +1,7 @@
 import streamlit as st
 
 import api
+from components_project import project_item_controls
 
 
 # Theme options shown in the settings menu. "UT Knoxville" = Tennessee Orange,
@@ -139,12 +140,13 @@ def apply_theme():
     
 
 
-def product_cards(products, per_row=3, key_prefix="browse", mode="browse", project_id=None):
+def product_cards(products, per_row=3, key_prefix="browse", mode="browse", project_id=None, is_owner=False):
     """Show a list of product dicts as a grid of cards.
  
     key_prefix: must differ for each call on the same page (each button needs a unique key).
     mode: "browse"  -> "Add to project" menu + View button (Browse and Chatbot pages)
-          "project" -> Remove-from-project button + View button (Projects page; pass project_id)
+          "project" -> checklist buttons: I'll buy this / Mark bought / Release / Undo / Remove
+                       (Projects page; pass project_id, and is_owner so owners get their extra buttons)
     """
     if not products:
         st.info("No products found. Try different words or loosen the filters.")
@@ -169,7 +171,8 @@ def product_cards(products, per_row=3, key_prefix="browse", mode="browse", proje
             with col.container(border=True):
                 if p.get("image_url"):
                     st.image(p["image_url"])
-                st.markdown(f"**{p['title']}**")
+                title = f"~~{p['title']}~~" if p.get("status") == "bought" else p["title"]  # crossed out once bought
+                st.markdown(f"**{title}**")
                 st.caption(f"{p.get('brand') or ''} · {p.get('category') or ''}")
                 price = p.get("price")
                 rating = p.get("rating")
@@ -188,6 +191,9 @@ def product_cards(products, per_row=3, key_prefix="browse", mode="browse", proje
                 if p.get("product_url"):
                     st.markdown(f"[View product ↗]({p['product_url']})")
  
+                if mode == "project":
+                    project_item_controls(p, project_id, is_owner, key_prefix)
+
                 b1, b2 = st.columns(2)
                 with b1:
                     if mode == "browse":
@@ -205,9 +211,7 @@ def product_cards(products, per_row=3, key_prefix="browse", mode="browse", proje
                                     r = api.post(f"/projects/{pid}/items", product_id=p["id"])
                                     st.toast(r.json().get("message", "Added") if r.ok else "Couldn't add item")
                     elif mode == "project":
-                        if st.button("Remove", key=f"premove_{key_prefix}_{p['id']}"):
-                            api.delete(f"/projects/{project_id}/items/{p['id']}")
-                            st.rerun()
+                        pass  # the buttons for this mode are drawn by project_item_controls above
 
 def show_recovery_code(code, button_key):
     """Display the code until the user confirms they saved it. Returns True once dismissed."""
@@ -217,4 +221,3 @@ def show_recovery_code(code, button_key):
     if st.button("I've saved it", key=button_key):
         return True
     return False
-

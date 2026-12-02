@@ -1,7 +1,9 @@
 import streamlit as st
 
 import api
+import api_auth
 from components import product_cards
+from components_project import show_flash
 
 # Manages the session state for the currently open project.
 if "open_project" not in st.session_state:
@@ -63,6 +65,10 @@ def show_project_list():
         st.info("No projects yet. Create one above, then add products from the Browse page.")
         return
 
+    if "bought_count" not in projects[0]:
+        st.warning("Your backend is missing the checklist update, so purchase progress is hidden. "
+                   "Replace backend/sharing.py with the newest version and restart the backend.")
+
     show_thumbs = st.toggle("Show thumbnails", value=True)
     per_row = 3
     for start in range(0, len(projects), per_row):
@@ -77,6 +83,9 @@ def show_project_list():
                 st.markdown(f"**Budget needed: ${p['total_price']:,.2f}**")
                 count = p["item_count"]
                 st.caption(f"{count} item{'s' if count != 1 else ''}")
+                if count and "bought_count" in p:
+                    st.progress(p["bought_count"] / count)
+                    st.caption(f"✅ {p['bought_count']} of {count} bought · ${p['spent']:,.2f} spent")
 
                 #Shows thumbnails
                 if show_thumbs:
@@ -109,7 +118,7 @@ def show_project_list():
                         with st.popover("Leave"):
                             st.write("Leave this shared project?")
                             if st.button("Yes, leave", key=f"confirm_leave_{p['id']}"):
-                                api.delete(f"/projects/{p['id']}/members/{st.session_state.username}")
+                                api.delete(f"/projects/{p['id']}/members/{api_auth.handle_in_path(st.session_state.username)}")
                                 st.rerun()
 
 
@@ -128,7 +137,7 @@ def show_members(project_id, is_owner):
         if is_owner:
             button_text = "Cancel invite" if m["status"] == "pending" else "Remove"
             if c2.button(button_text, key=f"rm_member_{project_id}_{m['username']}"):
-                api.delete(f"/projects/{project_id}/members/{m['username']}")
+                api.delete(f"/projects/{project_id}/members/{api_auth.handle_in_path(m['username'])}")
                 st.rerun()
     if not data["members"]:
         st.caption("Just you so far.")
@@ -141,10 +150,17 @@ def show_project_detail(project_id):
         st.session_state.open_project = None
         st.rerun()
     data = r.json()
+    summary = data.get("summary")
+    if summary is None:  # an older backend that doesn't have the checklist
+        if st.button("← All projects"):
+            st.session_state.open_project = None
+            st.rerun()
+        st.warning("Your backend is missing the checklist update. Replace backend/sharing.py with the "
+                   "newest version and restart the backend, then reload this page.")
+        st.stop()
     project = data["project"]
     is_owner = project["role"] == "owner"
     results = data["results"]
-    total = sum(p["price"] for p in results)
 
     if st.button("← All projects"):
         st.session_state.open_project = None
@@ -158,7 +174,7 @@ def show_project_detail(project_id):
     if is_owner:
         with t2.popover("➕ Invite"):
             st.write("Invite someone by their username. They'll need to accept before they can see this project.")
-            invitee = st.text_input("Username", key=f"invite_name_{project_id}")
+            invitee = st.text_input("Username (with tag)", key=f"invite_name_{project_id}", placeholder="Alex#1234")
             if st.button("Send invite", key=f"send_invite_{project_id}", type="primary"):
                 if not invitee.strip():
                     st.error("Enter a username.")
@@ -170,13 +186,31 @@ def show_project_detail(project_id):
                     else:
                         st.error(error_detail(resp, "Couldn't send the invitation."))
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Budget needed", f"${total:,.2f}")
-    m2.metric("Items", len(results))
-    m3.metric("Average price", f"${total / len(results):,.2f}" if results else "–")
+    show_flash()  # for example "Jane#4821 is already buying this."
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Bought", f"{summary['bought_count']} of {summary['item_count']}")
+    m2.metric("Spent so far", f"${summary['spent']:,.2f}")
+    m3.metric("Still to buy", f"${summary['remaining']:,.2f}")
+    m4.metric("Budget needed", f"${summary['total']:,.2f}")
+    if summary["item_count"]:
+        st.progress(summary["bought_count"] / summary["item_count"])
+        st.caption(f"{summary['claimed_count']} claimed, waiting to be bought")
 
     if results:
-        product_cards(results, key_prefix=f"proj{project_id}", mode="project", project_id=project_id)
+        # Filter the checklist. The numbers in the labels are live counts.
+        wanted = {"All": None, "Still needed": "available", "Claimed": "claimed", "Bought": "bought"}
+        labels = {
+            name: f"{name} ({len([i for i in results if status is None or i['status'] == status])})"
+            for name, status in wanted.items()
+        }
+        choice = st.radio("Show", list(labels), format_func=lambda n: labels[n], horizontal=True,
+                          key=f"filter_{project_id}", label_visibility="collapsed")
+        shown = [i for i in results if wanted[choice] is None or i["status"] == wanted[choice]]
+        if shown:
+            product_cards(shown, key_prefix=f"proj{project_id}", mode="project",
+                          project_id=project_id, is_owner=is_owner)
+        else:
+            st.info(f"Nothing under '{choice}'.")
     else:
         st.info("This project is empty. Use 'Add to project' on a product card.")
 
@@ -195,7 +229,7 @@ def show_project_detail(project_id):
         with st.popover("Leave this project"):
             st.write("Leave this shared project?")
             if st.button("Yes, leave", key=f"confirm_leave_detail_{project_id}"):
-                api.delete(f"/projects/{project_id}/members/{st.session_state.username}")
+                api.delete(f"/projects/{project_id}/members/{api_auth.handle_in_path(st.session_state.username)}")
                 st.session_state.open_project = None
                 st.rerun()
 
