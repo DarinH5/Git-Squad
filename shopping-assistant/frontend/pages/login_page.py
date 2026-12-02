@@ -14,9 +14,13 @@ with center:
     with st.container(border=True):
         login_tab, signup_tab = st.tabs(["Sign in", "Create account"])
         with login_tab:
-            username = st.text_input("Username", key="li_user")
-            password = st.text_input("Password", type="password", key="li_pw")
-            if st.button("Sign in", type="primary", use_container_width=True):
+            with st.form("login_form", enter_to_submit=True):
+                username = st.text_input("Username", key="li_user")
+                password = st.text_input("Password", type="password", key="li_pw")
+                submitted = st.form_submit_button(
+                    "Sign in", type="primary", use_container_width=True
+                )
+            if submitted:
                 ok, msg = api.login(username, password)
                 if ok:
                     st.rerun()
@@ -32,12 +36,24 @@ with center:
                     del st.session_state["recovery_to_show"]
                     st.rerun()
             else:
-                new_user = st.text_input("Choose a username", key="su_user")
-                new_pw = st.text_input("Choose a password (8+ characters)", type="password", key="su_pw")
-                if st.button("Create account", type="primary", use_container_width=True):
-                    ok, msg, code = api.signup(new_user, new_pw)
-                    if ok:
-                        st.session_state.recovery_to_show = code
-                        st.rerun()
+                with st.form("signup_form", enter_to_submit=True):
+                    new_user = st.text_input("Choose a username", key="su_user")
+                    new_pw = st.text_input(
+                        "Choose a password (8+ characters)", type="password", key="su_pw"
+                    )
+                    confirm_pw = st.text_input(
+                        "Re-enter password", type="password", key="su_pw_confirm"
+                    )
+                    submitted = st.form_submit_button(
+                        "Create account", type="primary", use_container_width=True
+                    )
+                if submitted:
+                    if new_pw != confirm_pw:
+                        st.error("Passwords do not match.")
                     else:
-                        st.error(msg)
+                        ok, msg, code = api.signup(new_user, new_pw)
+                        if ok:
+                            st.session_state.recovery_to_show = code
+                            st.rerun()
+                        else:
+                            st.error(msg)
