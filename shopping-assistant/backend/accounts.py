@@ -1,13 +1,13 @@
 """
-Accounts: Google sign-in, usernames with a #tag, and one-time codes sent by email.
+Accounts: password login, Google sign-in, and one-time codes sent by email.
 
 Hook it into main.py with these lines at the very bottom (after all other routes):
 
     import accounts
     accounts.register(app, get_db, get_current_user, create_token, DB_PATH)
 
-It owns /login and /signup-style flows now, so DELETE the old /signup and /login routes from main.py
-(register() stops with a clear message if they're still there).
+It owns /login and Google/email authentication flows. Password signup and recovery-code routes remain
+in main.py.
 
 How a Google sign-in works (the browser leaves Streamlit and comes back, so it's a new session):
   1. The "Continue with Google" button opens   <backend>/auth/google/start
@@ -43,7 +43,10 @@ from pydantic import BaseModel, Field
 
 from pathlib import Path
 
-import mailer
+try:
+    from . import mailer
+except ImportError:
+    import mailer
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -437,11 +440,10 @@ def report_setup(env_files):
 
 def register(app, get_db, get_current_user, create_token, db_path):
     env_files = load_env_files()
-    # Fail early, with a clear message, if the old routes are still in main.py
+    # Password signup remains in main.py; this module owns password login.
     existing = {(m, r.path) for r in app.routes for m in (getattr(r, "methods", None) or ())}
-    for method, path in (("POST", "/login"), ("POST", "/signup")):
-        if (method, path) in existing:
-            raise RuntimeError(f"Delete the old {method} {path} route from main.py: accounts.py replaces it.")
+    if ("POST", "/login") in existing:
+        raise RuntimeError("Delete the old POST /login route from main.py: accounts.py replaces it.")
     init_tables(db_path)
     report_setup(env_files)
 

@@ -10,7 +10,7 @@ def signup(username, password):
     """Returns (ok, message, recovery_code). The code is only returned on success."""
     try:
         r = requests.post(f"{API}/signup", json={"username": username, "password": password}, timeout=45)
-    except requests.ConnectionError:
+    except requests.RequestException:
         return False, "Can't reach the backend. Is uvicorn running?", None
     if r.status_code == 201:
         return True, "Account created!", r.json().get("recovery_code")
@@ -59,6 +59,7 @@ def logout():
     for key in (
         "token", "username", "messages", "recovery_to_show", "open_project",
         "app_theme", "saved_theme", "theme_selector", "theme_user",
+        "signup_recovery_code", "signup_recovery_username",
     ):
         st.session_state.pop(key, None)
     st.session_state.logged_in = False

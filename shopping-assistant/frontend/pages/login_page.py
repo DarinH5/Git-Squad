@@ -1,5 +1,6 @@
 import streamlit as st
 
+import api
 import api_auth
 from components_account import google_button
 
@@ -104,10 +105,62 @@ with col2:
                 st.switch_page("pages/recover_page.py")
 
         with signup_tab:
-            st.write("Create your account with Google. It verifies your email, which is how you'll "
-                     "reset your password later. You'll choose your own username next.")
+            st.write("Create an account with a username and password, or use Google.")
+            recovery_code = st.session_state.get("signup_recovery_code")
+            if recovery_code:
+                st.success(
+                    f"Account {st.session_state.signup_recovery_username} created. "
+                    "Save this recovery code, then sign in."
+                )
+                st.warning("This code is shown only once. Keep it somewhere safe.")
+                st.code(recovery_code, language=None)
+                if st.button("I've saved my recovery code", key="signup_code_saved"):
+                    st.session_state.pop("signup_recovery_code", None)
+                    st.session_state.pop("signup_recovery_username", None)
+                    st.rerun()
+            else:
+                with st.form("password_signup", enter_to_submit=True):
+                    username = st.text_input("Username", max_chars=32, key="su_password_username")
+                    password = st.text_input(
+                        "Password (8-72 bytes)", type="password", max_chars=72, key="su_password"
+                    )
+                    confirm_password = st.text_input(
+                        "Confirm password", type="password", max_chars=72, key="su_password_confirm"
+                    )
+                    submitted = st.form_submit_button("Create account", type="primary")
+                if submitted:
+                    if not username.strip():
+                        st.error("Enter a username.")
+                    elif len(username.strip()) < 3:
+                        st.error("Username must contain at least 3 characters.")
+                    elif not password:
+                        st.error("Enter a password.")
+                    elif len(password.encode("utf-8")) > 72:
+                        st.error("Password must be no more than 72 bytes.")
+                    elif len(password) < 8:
+                        st.error("Password must be at least 8 characters.")
+                    elif password != confirm_password:
+                        st.error("Passwords do not match.")
+                    else:
+                        ok, msg, code = api.signup(username.strip(), password)
+                        if ok:
+                            if code:
+                                st.session_state.signup_recovery_code = code
+                                st.session_state.signup_recovery_username = username.strip()
+                                st.rerun()
+                            else:
+                                st.error(
+                                    "Account created, but no recovery code was returned. "
+                                    "Sign in and generate a new code from your profile."
+                                )
+                        else:
+                            st.error(msg or "Could not create the account.")
+
             if config["google_enabled"]:
+                st.divider()
                 google_button(config["start_url"], "Sign up with Google")
             elif not backend_problem:
-                st.info("Google sign-in isn't set up on this server yet. Developers: add GOOGLE_CLIENT_ID and "
-                        "GOOGLE_CLIENT_SECRET to backend/.env, then restart the backend (see SETUP_AUTH.md).")
+                st.caption(
+                    "Google sign-up is also available when GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET "
+                    "are configured on the backend."
+                )

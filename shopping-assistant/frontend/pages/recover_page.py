@@ -54,8 +54,8 @@ else:
         st.session_state.pop("reset_email", None)
         st.rerun()
 
-# Accounts made before email sign-in only have a recovery code
-with st.expander("Older account with a recovery code?"):
+# Password-only accounts use the one-time recovery code shown at signup.
+with st.expander("Recover with a recovery code"):
     with st.form("legacy_recover"):
         username = st.text_input("Username", key="leg_user")
         legacy_code = st.text_input("Recovery code", key="leg_code", placeholder="XXXX-XXXX-XXXX-XXXX")

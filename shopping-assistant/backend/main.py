@@ -465,6 +465,42 @@ def get_preferences(user: dict = Depends(get_current_user), db: sqlite3.Connecti
     return get_shopping_profile(db, user["id"])
 
 
+@app.post("/signup", status_code=201)
+def signup(body: SignupRequest, db: sqlite3.Connection = Depends(get_db)):
+    """Create a password account and return its one-time recovery code."""
+    ensure_bcrypt_safe(body.password)
+    username = body.username.strip()
+    if len(username) < 3:
+        raise HTTPException(status_code=422, detail="Username must contain at least 3 non-space characters")
+    if db.execute(
+        "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)
+    ).fetchone():
+        raise HTTPException(status_code=409, detail="That username is taken")
+
+    recovery_code = new_recovery_code()
+    password_hash = hash_password(body.password)
+    recovery_hash = hash_recovery_code(recovery_code)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute(
+            "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)
+        ).fetchone():
+            raise HTTPException(status_code=409, detail="That username is taken")
+        db.execute(
+            "INSERT INTO users (username, password_hash, recovery_hash) VALUES (?, ?, ?)",
+            (username, password_hash, recovery_hash),
+        )
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except sqlite3.IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="That username is taken") from exc
+
+    return {"message": "Account created", "recovery_code": recovery_code}
+
+
 # Change password while logged in. Needs the current password, so a stolen session can't lock you out.
 # Returns 400 (not 401) for a wrong password, because the frontend treats 401 as "token expired".
 @app.post("/me/password")
@@ -985,11 +1021,18 @@ def delete_saved_search(search_id: int, user: dict = Depends(get_current_user),
 # The sharing module owns every /projects route, including membership and permissions.
 # The module may be named sharing.py or shopping.py in the local project.
 try:
-    import sharing as project_sharing
+    from . import sharing as project_sharing
 except ImportError:
-    import shopping as project_sharing
+    try:
+        import sharing as project_sharing
+    except ImportError:
+        import shopping as project_sharing
 
 project_sharing.register(app, get_db, get_current_user, DB_PATH)
 
-import accounts
+try:
+    from . import accounts
+except ImportError:
+    import accounts
+
 accounts.register(app, get_db, get_current_user, create_token, DB_PATH)
