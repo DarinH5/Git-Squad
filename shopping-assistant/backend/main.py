@@ -26,8 +26,12 @@ except ImportError:
 
 try:
     from .ai import interpret_intent
+    from .advanced_intent import analyze_shopping_request, build_gemini_prompt, merge_llm_interpretation, explain_plan
+    from .recommendations import rank_products_for_request, summarize_recommendations
 except ImportError:
     from ai import interpret_intent
+    from advanced_intent import analyze_shopping_request, build_gemini_prompt, merge_llm_interpretation, explain_plan
+    from recommendations import rank_products_for_request, summarize_recommendations
 
 try:
     from .ebay_service import EbayAPIError, ebay_is_configured, search_ebay_products
@@ -664,12 +668,7 @@ def interpret_search_query(query, categories):
     local = interpret_intent(query, categories)
     if gemini_client is None:
         return local
-    prompt = f"""
-    Extract a shopping request into JSON with keywords, min_price, max_price,
-    category, and explanation. Only use categories from: {categories}.
-    Use null for unspecified price limits. Do not invent products.
-    User request: {query}
-    """
+    prompt = build_gemini_prompt(query, categories, local)
     try:
         response = gemini_client.models.generate_content(
             model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
@@ -677,21 +676,8 @@ def interpret_search_query(query, categories):
             config={"response_mime_type": "application/json"},
         )
         parsed = json.loads(response.text or "{}")
-        if not isinstance(parsed, dict):
-            return local
-        result = {**local, **parsed}
-        if not isinstance(result.get("keywords"), str) or not result["keywords"].strip():
-            result["keywords"] = local["keywords"]
-        if result.get("category") not in categories:
-            result["category"] = local["category"]
-        for key in ("min_price", "max_price"):
-            value = result.get(key)
-            result[key] = float(value) if value is not None else None
-            if result[key] is not None and result[key] < 0:
-                result[key] = local[key]
-        if (result["min_price"] is not None and result["max_price"] is not None
-                and result["min_price"] > result["max_price"]):
-            result["min_price"], result["max_price"] = local["min_price"], local["max_price"]
+        result = merge_llm_interpretation(local, parsed, categories)
+        result["explanation"] = result.get("explanation") or explain_plan(result)
         return result
     except Exception:
         # Provider outages, malformed JSON, and rate limits must not break shopping.
@@ -904,13 +890,15 @@ def ai_search(
             detail="Gemini returned an invalid price range."
         )
 
+    effective_limit = min(body.limit, max(1, int(filters.get("requested_count") or body.limit)))
     products, source = retrieve_products(
         db=db, query=keywords, min_price=min_price, max_price=max_price,
-        category=category, limit=body.limit
+        category=category, limit=effective_limit
     )
 
     profile = get_shopping_profile(db, user["id"])
     ranked = personalize_products(products, profile)
+    ranked = rank_products_for_request(ranked, filters, effective_limit)
     return {
         "query": body.query,
         "interpretation": filters.get("explanation", ""),
@@ -921,8 +909,10 @@ def ai_search(
             "max_price": max_price,
             "category": category
         },
+        "intent": filters,
+        "recommendation_summary": summarize_recommendations(ranked),
         "agents": [
-            {"name": "Shopping Intent Agent", "status": "complete", "task": "Extracted product keywords, category, and budget."},
+            {"name": "Shopping Intent Agent", "status": "complete", "task": "Extracted product keywords, constraints, priorities, and preferences."},
             {"name": "Profile Agent", "status": "complete", "task": "Applied saved shopping preferences."},
             {"name": "Recommendation Agent", "status": "complete", "task": "Ranked matching products and generated explanations."}
         ],
@@ -941,6 +931,7 @@ def agent_shop(
     category_rows = db.execute("SELECT DISTINCT category FROM products ORDER BY category").fetchall()
     categories = [r["category"] for r in category_rows if r["category"]]
     profile = get_shopping_profile(db, user["id"])
+    filters = interpret_intent(body.query, categories)
     if gemini_client:
         try:
             filters = interpret_search_query(body.query, categories)
@@ -958,28 +949,32 @@ def agent_shop(
             category = None
             explanation = "Gemini was unavailable, so I used the built-in shopping intent parser and your saved preferences."
     else:
-        words, shown, low, high = parse_search(body.query)
-        keywords = " ".join(shown) or body.query
-        category = None
-        explanation = "I used the built-in shopping intent parser and your saved preferences. Add a Gemini API key to enable natural-language AI interpretation."
+        keywords = filters.get("keywords") or body.query
+        low, high = filters.get("min_price"), filters.get("max_price")
+        category = filters.get("category") if filters.get("category") in categories else None
+        explanation = filters.get("explanation") or "I used the built-in shopping intent parser and your saved preferences. Add a Gemini API key to enable LLM-assisted interpretation."
     if profile.get("budget_min") is not None:
         low = max(low or 0, profile["budget_min"])
     if profile.get("budget_max") is not None:
         high = min(high, profile["budget_max"]) if high is not None else profile["budget_max"]
-    products, source = retrieve_products(db, keywords, low, high, category, body.limit)
+    effective_limit = min(body.limit, max(1, int(filters.get("requested_count") or body.limit)))
+    products, source = retrieve_products(db, keywords, low, high, category, effective_limit)
     ranked = personalize_products(products, profile)
+    ranked = rank_products_for_request(ranked, filters, effective_limit)
     active = any(profile.get(k) for k in ("preferred_categories", "preferred_brands", "avoided_brands", "preferred_retailers", "budget_min", "budget_max", "interests", "profile_notes"))
     return {
         "query": body.query,
         "interpretation": explanation,
         "source": source,
         "applied": {"keywords": keywords, "min_price": low, "max_price": high, "category": category},
+        "intent": filters,
+        "recommendation_summary": summarize_recommendations(ranked),
         "personalized": active,
         "agents": [
-            {"name": "Intent Agent", "status": "complete", "task": "Understood the product request and budget."},
+            {"name": "Intent Agent", "status": "complete", "task": "Extracted product type, budget, hard requirements, preferences, exclusions, and shopping goal."},
             {"name": "Profile Agent", "status": "complete", "task": "Applied the user's saved preferences." if active else "No saved preferences yet; used request details only."},
             {"name": "Product Research Agent", "status": "complete", "task": "Retrieved matching products from the catalog."},
-            {"name": "Ranking Agent", "status": "complete", "task": "Ranked products with explainable preference signals."}
+            {"name": "Ranking Agent", "status": "complete", "task": "Ranked products using request fit, product evidence, and explainable profile signals."}
         ],
         "results": ranked
     }
