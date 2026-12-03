@@ -1,64 +1,35 @@
-"""Embedded shopping-agent workflow.
+"""Shopping-agent orchestration and natural-language intent compatibility layer.
 
-The app deliberately uses deterministic local parsing as a reliable baseline.
-An optional LLM can enrich intent extraction, but is never required for core search.
+The richer deterministic parser lives in ``advanced_intent``.  This module
+retains the original ``interpret_intent`` contract so existing callers and
+teammate-owned API code continue to receive the familiar keyword and price
+fields while gaining the additional structured shopping plan.
 """
 from __future__ import annotations
 
-import re
 from typing import Any
+
+try:
+    from .advanced_intent import analyze_shopping_request, explain_plan
+except ImportError:  # supports running this file directly from backend/
+    from advanced_intent import analyze_shopping_request, explain_plan
 
 
 def interpret_intent(query: str, categories: list[str] | None = None) -> dict[str, Any]:
-    """Extract product keywords and common budget constraints without an LLM."""
-    text = (query or "").strip()
-    categories = categories or []
-    low = high = None
-    cleaned = text
-
-    def take(pattern: str):
-        nonlocal cleaned
-        match = re.search(pattern, cleaned, flags=re.IGNORECASE)
-        if match:
-            cleaned = cleaned[:match.start()] + " " + cleaned[match.end():]
-        return match
-
-    number = r"\$?\s*(\d+(?:,\d{3})*(?:\.\d+)?)"
-    match = take(rf"\bbetween\s+{number}\s+(?:and|to|-)\s*{number}")
-    if match:
-        low, high = sorted((float(match.group(1).replace(",", "")),
-                            float(match.group(2).replace(",", ""))))
-    else:
-        match = take(rf"\b(?:under|below|less than|up to|at most|max(?:imum)?)\s*{number}")
-        if match:
-            high = float(match.group(1).replace(",", ""))
-        match = take(rf"\b(?:over|above|more than|at least|min(?:imum)?)\s*{number}")
-        if match:
-            low = float(match.group(1).replace(",", ""))
-
-    category = None
-    lowered = cleaned.casefold()
-    for candidate in sorted(categories, key=len, reverse=True):
-        if candidate and candidate.casefold() in lowered:
-            category = candidate
-            cleaned = re.sub(re.escape(candidate), " ", cleaned, flags=re.IGNORECASE)
-            break
-
-    filler = {"find", "show", "get", "buy", "want", "need", "looking", "for",
-              "me", "some", "best", "good", "please", "recommend", "recommendations"}
-    keywords = " ".join(w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", cleaned)
-                        if w.casefold() not in filler).strip()
+    """Interpret a request and preserve the legacy search-filter keys."""
+    plan = analyze_shopping_request(query, categories or [])
     return {
-        "keywords": keywords or text,
-        "min_price": low,
-        "max_price": high,
-        "category": category,
-        "explanation": "I translated your request into product keywords and budget filters.",
+        **plan,
+        "keywords": plan.get("keywords") or (query or "").strip(),
+        "min_price": plan.get("min_price"),
+        "max_price": plan.get("max_price"),
+        "category": plan.get("category"),
+        "explanation": explain_plan(plan),
     }
 
 
 class ShoppingAgent:
-    """Small orchestrator for intent, catalog retrieval, and personalization."""
+    """Orchestrate intent extraction, profile retrieval, search, and ranking."""
 
     def __init__(self, search_fn, profile_fn, rank_fn):
         self.search_fn = search_fn
@@ -68,23 +39,25 @@ class ShoppingAgent:
     def run(self, query: str, user_id: int, categories: list[str], limit: int = 12):
         intent = interpret_intent(query, categories)
         profile = self.profile_fn(user_id)
+        effective_limit = min(max(int(intent.get("requested_count") or limit), 1), limit)
         results = self.search_fn(
             q=intent["keywords"],
             min_price=intent["min_price"],
             max_price=intent["max_price"],
             category=intent["category"],
-            limit=limit,
+            limit=effective_limit,
         )
         products = self.rank_fn(results.get("results", []), profile)
         return {
             "query": query,
             "interpretation": intent["explanation"],
             "applied": {k: intent[k] for k in ("keywords", "min_price", "max_price", "category")},
+            "intent": intent,
             "personalized": bool(profile),
             "agents": [
-                {"name": "Intent Agent", "status": "complete", "task": "Parsed product intent and budget."},
+                {"name": "Intent Agent", "status": "complete", "task": "Parsed product intent, constraints, preferences, and exclusions."},
                 {"name": "Profile Agent", "status": "complete", "task": "Loaded saved shopping preferences."},
-                {"name": "Product Research Agent", "status": "complete", "task": "Searched the product catalog."},
+                {"name": "Product Research Agent", "status": "complete", "task": "Searched the product catalog using the interpreted request."},
                 {"name": "Ranking Agent", "status": "complete", "task": "Applied explainable recommendation signals."},
             ],
             "results": products,
