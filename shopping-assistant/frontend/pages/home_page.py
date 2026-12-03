@@ -6,6 +6,60 @@ from components import product_cards
 st.title("Your AI shopping assistant")
 st.caption("Tell the agents what you need. They will interpret your request, apply your preferences, and rank matching products.")
 
+
+def _display_intent(intent):
+    """Show the structured interpretation so shoppers can verify the request."""
+    if not isinstance(intent, dict):
+        return
+    with st.expander("What I understood", expanded=False):
+        st.caption(intent.get("explanation") or "Structured interpretation of your shopping request")
+        left, right = st.columns(2)
+        left.markdown("**Search terms**")
+        left.write(intent.get("keywords") or "Not identified")
+        left.markdown("**Category**")
+        left.write(intent.get("category") or "Any category")
+        minimum, maximum = intent.get("min_price"), intent.get("max_price")
+        left.markdown("**Budget**")
+        if minimum is not None and maximum is not None:
+            left.write(f"${minimum:,.2f}–${maximum:,.2f}")
+        elif maximum is not None:
+            left.write(f"Up to ${maximum:,.2f}")
+        elif minimum is not None:
+            left.write(f"From ${minimum:,.2f}")
+        else:
+            left.write("No budget specified")
+        right.markdown("**Must-have features**")
+        right.write(", ".join(intent.get("required_attributes", [])) or "None specified")
+        right.markdown("**Preferred features**")
+        right.write(", ".join(intent.get("preferred_attributes", [])) or "None specified")
+        right.markdown("**Excluded features**")
+        right.write(", ".join(intent.get("excluded_attributes", [])) or "None specified")
+        right.markdown("**Preferred brands**")
+        right.write(", ".join(intent.get("preferred_brands", [])) or "None specified")
+        right.markdown("**Use cases**")
+        right.write(", ".join(intent.get("use_cases", [])) or "Not specified")
+        if intent.get("warnings"):
+            for warning in intent["warnings"]:
+                st.warning(warning)
+        if intent.get("clarification_questions"):
+            for question in intent["clarification_questions"]:
+                st.info(question)
+
+
+def _display_recommendation_summary(summary):
+    """Surface transparent match counts and listing limitations."""
+    if not isinstance(summary, dict):
+        return
+    total = summary.get("total", 0)
+    matching = summary.get("matching", 0)
+    excluded = summary.get("excluded", 0)
+    st.caption(f"Request fit: {matching} of {total} results confirmed · {excluded} excluded by request")
+    if summary.get("message"):
+        st.caption(summary["message"])
+    missing = summary.get("unconfirmed_required_attributes", [])
+    if missing:
+        st.caption("Listings that may need closer review: " + ", ".join(missing))
+
 with st.container(border=True):
     st.markdown("**Try asking**")
     examples = [
@@ -30,6 +84,8 @@ for index, message in enumerate(st.session_state.shopping_history):
                     st.markdown(f"**{agent['name']}** · {agent['status'].title()}")
                     st.caption(agent["task"])
         if message.get("products") is not None:
+            _display_intent(message.get("intent"))
+            _display_recommendation_summary(message.get("recommendation_summary"))
             if message.get("personalized"):
                 st.caption("✨ Ranked using your saved shopping profile")
             product_cards(message["products"], key_prefix=f"agent_chat_{index}")
@@ -66,6 +122,8 @@ if query and query.strip():
             "products": products,
             "agents": data.get("agents", []),
             "personalized": data.get("personalized", False),
+            "intent": data.get("intent"),
+            "recommendation_summary": data.get("recommendation_summary"),
         })
     else:
         try:
