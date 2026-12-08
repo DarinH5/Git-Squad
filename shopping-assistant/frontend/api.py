@@ -56,9 +56,26 @@ def login(username, password):
 
 
 def logout():
-    for key in ("token", "username", "messages", "recovery_to_show", "open_project"):
+    for key in (
+        "token",
+        "username",
+        "messages",
+        "recovery_to_show",
+        "open_project",
+        "app_theme",
+        "saved_theme",
+        "theme_selector",
+        "theme_user",
+        "profile_theme_selector",
+        "pending_theme",
+        "theme_save_in_progress",
+        "theme_message",
+        "signup_recovery_code",
+        "signup_recovery_username",
+    ):
         st.session_state.pop(key, None)
     st.session_state.logged_in = False
+    st.session_state.app_theme = "Cream"
 
 
 def _request(method, path, body=None, **params):
