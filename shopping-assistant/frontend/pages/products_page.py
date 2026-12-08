@@ -1,7 +1,7 @@
 import streamlit as st
 
 import api
-from components import product_cards
+from components import mascot_empty, mascot_error, product_cards
 
 st.title("Explore products")
 st.caption("Search the catalog and narrow results by category and budget.")
@@ -26,13 +26,16 @@ if search_clicked:
 try:
     r = api.get("/search", **st.session_state.browse_query)
 except RuntimeError as exc:
-    st.error(str(exc))
+    mascot_error(str(exc))
     st.stop()
 if r.ok:
     data = r.json()
-    st.caption(f"{len(data['results'])} products · recommendations may reflect your saved profile")
-    product_cards(data["results"], per_row=3, key_prefix="browse")
+    if not data["results"]:
+        mascot_empty("Nothing matched that search. Try different words, another category, or a higher max price.")
+    else:
+        st.caption(f"{len(data['results'])} products · recommendations may reflect your saved profile")
+        product_cards(data["results"], per_row=3, key_prefix="browse")
 else:
-    st.error("Product search failed. Please check your filters and try again.")
+    mascot_error("Product search failed. Please check your filters and try again.")
     with st.expander("Technical details"):
         st.code(r.text[:1000])

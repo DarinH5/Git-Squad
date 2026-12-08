@@ -1,7 +1,9 @@
+from pathlib import Path
+
 import streamlit as st
 
-import api
 import api_auth
+from components import mascot_error
 from components_account import google_button
 
 # What each error code from the Google trip means for the person
@@ -20,8 +22,47 @@ st.markdown("""
     <style>
         .login_title { text-align: center; font-size: 5rem !important; }
         div[data-testid="stTextInput"] label { display: block !important; text-align: center !important; }
+        /* Log in / Create account: two equal, centred tabs. The active one (and the one under the cursor) glows. */
+        .stApp .stTabs [role="tablist"], .stApp .stTabs [role="tablist"] > div { overflow: visible !important; }
+        .stApp .stTabs [role="tablist"] { display: grid !important; width: 100%; padding: 6px 2px 10px 2px; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+        .stApp [data-baseweb="tab-highlight"], .stApp [data-baseweb="tab-border"], .stApp .react-aria-SelectionIndicator { display: none !important; }
+        .stApp .stTabs [role="tab"] {
+            justify-content: center; padding: 0.65rem 0.5rem !important; border-radius: 10px;
+            border: 1px solid var(--border, #cccccc) !important; background: var(--surface, #ffffff) !important;
+            transition: box-shadow 0.15s, border-color 0.15s;
+        }
+        .stApp .stTabs [role="tab"] p { font-weight: 600; margin: 0; color: var(--muted, #666666) !important; }
+        .stApp .stTabs [role="tab"]:hover {
+            border-color: var(--accent, #444444) !important;
+            box-shadow: 0 0 10px color-mix(in srgb, var(--accent, #444444) 45%, transparent);
+        }
+        .stApp .stTabs [role="tab"][aria-selected="true"] {
+            border: 2px solid var(--accent, #444444) !important;
+            box-shadow: 0 0 16px color-mix(in srgb, var(--accent, #444444) 55%, transparent);
+        }
+        .stApp .stTabs [role="tab"][aria-selected="true"] p { color: var(--text, #111111) !important; }
+        /* The main Log in button spans the form; Forgot password? is a quiet centred link underneath */
+        .stApp [data-testid="stForm"] [data-testid="stElementContainer"]:has(.stFormSubmitButton), .stApp [data-testid="stForm"] .stFormSubmitButton { width: 100% !important; }
+        .stApp [data-testid="stForm"] .stFormSubmitButton > button { width: 100%; padding: 0.6rem 1rem; font-weight: 600; }
+        .stApp [class*="st-key-forgot"] { display: flex; flex-direction: column; align-items: center; }
+        .stApp [class*="st-key-forgot"] .stButton > button:not([kind="primary"]):not(:disabled) {
+            border-color: transparent !important; background: transparent !important; box-shadow: none;
+            color: var(--muted, #666666) !important; text-decoration: underline; text-underline-offset: 3px;
+        }
+        .stApp [class*="st-key-forgot"] .stButton > button:not([kind="primary"]):not(:disabled):hover {
+            background: transparent !important; border-color: transparent !important;
+            color: var(--accent, #444444) !important; text-decoration-thickness: 2px;
+        }
+        .stApp [class*="st-key-forgot"] .stButton > button:not([kind="primary"]):not(:disabled):hover * {
+            color: var(--accent, #444444) !important;
+        }
+        .stApp [data-testid="stCaptionContainer"] { text-align: center; }
+        /* The logo: centred, and kept crisp because it is pixel art */
+        .stApp [data-testid="stElementContainer"]:has([data-testid="stImage"]) { width: 100% !important; display: flex; justify-content: center; }
+        .stApp [data-testid="stFullScreenFrame"]:has([data-testid="stImage"]) { display: flex; justify-content: center; width: 100%; }
+        .stApp [data-testid="stImage"] { margin: 0 auto 0.5rem auto; }
+        .stApp [data-testid="stImage"] img { image-rendering: pixelated; }
     </style>
-    <h1 class="login_title">Welcome</h1>
 """, unsafe_allow_html=True)
 
 # ---- Coming back from Google: the address carries a one-time ticket or an error code ----
@@ -44,35 +85,48 @@ def show_signup_completion(ticket):
     """A new person came back from Google: pick a username (and optionally a password)."""
     ok, info = api_auth.signup_info(ticket)
     if not ok:
-        st.error(info)
-        if st.button("Start over"):
-            st.query_params.clear()
-            st.rerun()
+        mascot_error(info)
+        with st.container(key="forgot_link"):
+            if st.button("Start over"):
+                st.query_params.clear()
+                st.rerun()
         return
-    st.success(f"Google confirmed your email: {info['email']}")
-    with st.form("google_signup_completion", enter_to_submit=True):
-        name = st.text_input("Choose a username", value=info["suggested_name"], key="su_name",
-                             help="We add a tag like #1234 so people with the same name can be told apart.")
-        pw = st.text_input("Password (optional)", type="password", key="su_pw",
-                           help="Leave both password fields blank to log in with Google only.")
-        confirm_pw = st.text_input("Re-enter password", type="password", key="su_pw_confirm")
+    st.markdown(
+        "<div style='text-align:center; margin: 0.25rem 0 1rem 0'>"
+        "<div style='font-size: 1.6rem; font-weight: 700'>One last step</div>"
+        "<div style='color: var(--muted, #666666)'>Choose a username to finish creating your account.</div>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    st.caption(f":material/check_circle: Google confirmed {info['email'].replace('@', '&#64;')}")
+    with st.form("signup_complete_form"):
+        name = st.text_input("Choose a username", value=info["suggested_name"], key="su_name")
+        st.caption("We add a tag like #1234 so people with the same name can be told apart.")
+        pw = st.text_input("Password", type="password", key="su_pw")
         submitted = st.form_submit_button("Create account", type="primary")
     if submitted:
-        if pw != confirm_pw:
-            st.error("Passwords do not match.")
-            return
         ok, msg = api_auth.complete_signup(ticket, name, pw or None)
         if ok:
             st.query_params.clear()
             st.rerun()
         else:
-            st.error(msg)
+            mascot_error(msg)
+    with st.container(key="forgot_link"):  # same quiet link style as "Forgot password?"
+        if st.button("Start over"):
+            st.query_params.clear()
+            st.rerun()
 
 
-col1, col2, col3 = st.columns([1, 1, 1])
+LOGO = Path(__file__).resolve().parent.parent / "assets" / "logo.png"
+
+col1, col2, col3 = st.columns([1, 1.4, 1])  # the form sits in the middle
 with col2:
+    if LOGO.exists():
+        st.image(str(LOGO), width=763)
+    else:  # no logo file yet: fall back to the name as text
+        st.markdown('<h1 class="login_title">ShopWiseAI</h1>', unsafe_allow_html=True)
     if message:
-        st.error(message)
+        mascot_error(message)
     if ticket:
         show_signup_completion(ticket)
     else:
@@ -90,77 +144,26 @@ with col2:
         with login_tab:
             if config["google_enabled"]:
                 google_button(config["start_url"], "Continue with Google")
-                st.caption("or log in with username/password")
-            with st.form("login_form", enter_to_submit=True):
+                st.markdown("<div style='text-align:center; color: var(--muted, #666666); font-size: 0.85rem; margin-bottom: 0.5rem'>or log in with username and password</div>", unsafe_allow_html=True)
+            with st.form("login_form"):
                 ident = st.text_input("Username or email", key="li_ident", placeholder="Alex#1234")
                 pw = st.text_input("Password", type="password", key="li_pw")
-                submitted = st.form_submit_button("Log in")
+                submitted = st.form_submit_button("Log in", type="primary")
             if submitted:
                 ok, msg = api_auth.login(ident, pw)
                 if ok:
                     st.rerun()
                 else:
-                    st.error(msg)
-            if st.button("Forgot password?"):
-                st.switch_page("pages/recover_page.py")
+                    mascot_error(msg)
+            with st.container(key="forgot_link"):
+                if st.button("Forgot password?"):
+                    st.switch_page("pages/recover_page.py")
 
         with signup_tab:
-            st.write("Create an account with a username and password, or use Google.")
-            recovery_code = st.session_state.get("signup_recovery_code")
-            if recovery_code:
-                st.success(
-                    f"Account {st.session_state.signup_recovery_username} created. "
-                    "Save this recovery code, then sign in."
-                )
-                st.warning("This code is shown only once. Keep it somewhere safe.")
-                st.code(recovery_code, language=None)
-                if st.button("I've saved my recovery code", key="signup_code_saved"):
-                    st.session_state.pop("signup_recovery_code", None)
-                    st.session_state.pop("signup_recovery_username", None)
-                    st.rerun()
-            else:
-                with st.form("password_signup", enter_to_submit=True):
-                    username = st.text_input("Username", max_chars=32, key="su_password_username")
-                    password = st.text_input(
-                        "Password (8-72 bytes)", type="password", max_chars=72, key="su_password"
-                    )
-                    confirm_password = st.text_input(
-                        "Confirm password", type="password", max_chars=72, key="su_password_confirm"
-                    )
-                    submitted = st.form_submit_button("Create account", type="primary")
-                if submitted:
-                    if not username.strip():
-                        st.error("Enter a username.")
-                    elif len(username.strip()) < 3:
-                        st.error("Username must contain at least 3 characters.")
-                    elif not password:
-                        st.error("Enter a password.")
-                    elif len(password.encode("utf-8")) > 72:
-                        st.error("Password must be no more than 72 bytes.")
-                    elif len(password) < 8:
-                        st.error("Password must be at least 8 characters.")
-                    elif password != confirm_password:
-                        st.error("Passwords do not match.")
-                    else:
-                        ok, msg, code = api.signup(username.strip(), password)
-                        if ok:
-                            if code:
-                                st.session_state.signup_recovery_code = code
-                                st.session_state.signup_recovery_username = username.strip()
-                                st.rerun()
-                            else:
-                                st.error(
-                                    "Account created, but no recovery code was returned. "
-                                    "Sign in and generate a new code from your profile."
-                                )
-                        else:
-                            st.error(msg or "Could not create the account.")
-
+            st.write("Create your account with Google. It verifies your email, which is how you'll "
+                     "reset your password later. You'll choose your own username next.")
             if config["google_enabled"]:
-                st.divider()
                 google_button(config["start_url"], "Sign up with Google")
             elif not backend_problem:
-                st.caption(
-                    "Google sign-up is also available when GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET "
-                    "are configured on the backend."
-                )
+                st.info("Google sign-in isn't set up on this server yet. Developers: add GOOGLE_CLIENT_ID and "
+                        "GOOGLE_CLIENT_SECRET to backend/.env, then restart the backend (see SETUP_AUTH.md).")

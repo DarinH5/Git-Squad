@@ -1,6 +1,7 @@
 """Saved searches: revisit a useful shopping request without retyping it."""
 import streamlit as st
 import api
+from components import mascot_empty, mascot_error
 
 st.title("Saved searches")
 st.caption("Keep useful shopping requests and run them again whenever you need.")
@@ -8,16 +9,16 @@ st.caption("Keep useful shopping requests and run them again whenever you need."
 try:
     response = api.get_saved_searches()
 except RuntimeError as exc:
-    st.error(str(exc))
+    mascot_error(str(exc))
     st.stop()
 
 if not response.ok:
-    st.error("Couldn't load saved searches. Please try again.")
+    mascot_error("Couldn't load saved searches. Please try again.")
     st.stop()
 
 saved = response.json()
 if not saved:
-    st.info("You haven't saved any searches yet. Run a search in AI Shopping and save it from the results.")
+    mascot_empty("You haven't saved any searches yet. Run a search in AI Shopping and save it from the results.")
 else:
     for item in saved:
         with st.container(border=True):
@@ -31,4 +32,4 @@ else:
                 result = api.delete_saved_search(item["id"])
                 if result.ok:
                     st.rerun()
-                st.error("Couldn't delete that saved search.")
+                mascot_error("Couldn't delete that saved search.")

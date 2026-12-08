@@ -6,12 +6,17 @@ import api_auth
 
 GOOGLE_BUTTON_CSS = """
 <style>
-a.google-btn {
+/* The theme's variables (--surface, --text, --accent) keep the button readable in every theme.
+   The values after the commas are the fallback if no theme is loaded. */
+.stApp a.google-btn {
     display: block; text-align: center; padding: 0.55rem 1rem; margin: 0.25rem 0 0.75rem 0;
-    border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
-    color: var(--text) !important; font-weight: 500; text-decoration: none !important;
+    border: 2px solid var(--accent, #747775) !important; border-radius: 8px;
+    background: var(--surface, #ffffff) !important;
+    color: var(--text, #1f1f1f) !important; font-weight: 600; text-decoration: none !important;
 }
-a.google-btn:hover { background: var(--background); }
+.stApp a.google-btn:hover {
+    background: var(--accent, #f2f2f2) !important; color: var(--accent_text, #1f1f1f) !important;
+}
 </style>
 """
 

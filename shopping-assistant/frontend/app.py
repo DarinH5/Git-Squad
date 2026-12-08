@@ -1,10 +1,14 @@
 """Streamlit entry point for the AI Shopping Assistant."""
+from pathlib import Path
+
 import streamlit as st
 import api
-from components import apply_theme, load_profile_theme
+import components
 
-st.set_page_config(page_title="Shopwise AI", layout="wide",
-                   initial_sidebar_state="expanded")
+# The browser tab icon: the robot's head (assets/favicon.png). Falls back to Streamlit's default if the file is missing.
+_favicon = Path(__file__).resolve().parent / "assets" / "favicon.png"
+st.set_page_config(page_title="Shopwise AI", page_icon=str(_favicon) if _favicon.exists() else None,
+                   layout="wide", initial_sidebar_state="expanded")
 
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
@@ -32,6 +36,11 @@ if st.session_state.logged_in:
             backend_url = api.API
             st.caption(f"Backend: {backend_url}")
             st.markdown(f"[API documentation]({backend_url}/docs)")
+    try:  # how many invitations are waiting for an answer
+        invites = api.get("/invites")
+        pending_invites = len(invites.json()) if invites.ok else 0
+    except Exception:
+        pending_invites = 0
     pg = st.navigation({
         "SHOP": [home_page, products_page, chatbot_page, projects_page],
         "ACCOUNT": [profile_page, faq_page],
@@ -43,6 +52,9 @@ else:
     </style>""", unsafe_allow_html=True)
     pg = st.navigation([login_page, recover_page], position="hidden")
 
-load_profile_theme()
-apply_theme()
+# Themes: load the saved theme once after sign-in, then paint the current theme on every run
+components.load_profile_theme()
+components.apply_theme()
+if st.session_state.logged_in:
+    components.invite_badge(pending_invites)
 pg.run()

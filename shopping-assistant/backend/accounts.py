@@ -1,13 +1,13 @@
 """
-Accounts: password login, Google sign-in, and one-time codes sent by email.
+Accounts: Google sign-in, usernames with a #tag, and one-time codes sent by email.
 
 Hook it into main.py with these lines at the very bottom (after all other routes):
 
     import accounts
     accounts.register(app, get_db, get_current_user, create_token, DB_PATH)
 
-It owns /login and Google/email authentication flows. Password signup and recovery-code routes remain
-in main.py.
+It owns /login and /signup-style flows now, so DELETE the old /signup and /login routes from main.py
+(register() stops with a clear message if they're still there).
 
 How a Google sign-in works (the browser leaves Streamlit and comes back, so it's a new session):
   1. The "Continue with Google" button opens   <backend>/auth/google/start
@@ -43,10 +43,7 @@ from pydantic import BaseModel, Field
 
 from pathlib import Path
 
-try:
-    from . import mailer
-except ImportError:
-    import mailer
+import mailer
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -362,8 +359,8 @@ def create_user(db, name, email, password, google_sub):
             continue
         try:
             cur = db.execute(
-                "INSERT INTO users (username, password_hash, email, email_verified, has_password, theme) "
-                "VALUES (?, ?, ?, 1, ?, 'Cream')",
+                "INSERT INTO users (username, password_hash, email, email_verified, has_password) "
+                "VALUES (?, ?, ?, 1, ?)",
                 (handle, password_hash, email, 1 if password else 0),
             )
             db.execute(
@@ -388,6 +385,49 @@ class CompleteSignup(BaseModel):
     ticket: str = Field(max_length=200)
     name: str = Field(max_length=60)
     password: Optional[str] = Field(default=None, max_length=72)
+
+
+class DeleteAccount(BaseModel):
+    username: str = Field(max_length=64)  # typed back as the "are you sure" step
+    password: Optional[str] = Field(default=None, max_length=200)  # needed unless the account is Google-only
+
+
+def erase_user(db, user_id):
+    """Remove one person and everything that belongs to them. The caller commits.
+
+    - Collections they own are deleted (with their items and members), also for people they were shared with.
+    - They disappear from other people's collections. Items they added, claimed, bought or wrote notes on
+      stay, but lose their name (a claim or purchase by them is cleared, so the item becomes "still needed").
+    """
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+    def columns(table):
+        return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+    def run(table, sql, *args, needs=()):
+        if table in tables and set(needs) <= columns(table):
+            db.execute(sql, args)
+
+    if "projects" in tables:
+        owned = [row[0] for row in db.execute("SELECT id FROM projects WHERE user_id = ?", (user_id,))]
+        for project_id in owned:
+            run("project_items", "DELETE FROM project_items WHERE project_id = ?", project_id)
+            run("project_members", "DELETE FROM project_members WHERE project_id = ?", project_id)
+        run("projects", "DELETE FROM projects WHERE user_id = ?", user_id)
+    run("project_members", "DELETE FROM project_members WHERE user_id = ?", user_id)
+    run("project_members", "UPDATE project_members SET invited_by = NULL WHERE invited_by = ?", user_id)
+    run("project_items", "UPDATE project_items SET added_by = NULL WHERE added_by = ?", user_id, needs=("added_by",))
+    run("project_items", "UPDATE project_items SET claimed_by = NULL, claimed_at = NULL WHERE claimed_by = ?",
+        user_id, needs=("claimed_by", "claimed_at"))
+    run("project_items", "UPDATE project_items SET purchased_by = NULL, purchased_at = NULL WHERE purchased_by = ?",
+        user_id, needs=("purchased_by", "purchased_at"))
+    run("project_items", "UPDATE project_items SET note_by = NULL WHERE note_by = ?", user_id, needs=("note_by",))
+    run("saved_searches", "DELETE FROM saved_searches WHERE user_id = ?", user_id)
+    run("auth_identities", "DELETE FROM auth_identities WHERE user_id = ?", user_id)
+    run("email_codes", "DELETE FROM email_codes WHERE user_id = ?", user_id)
+    run("auth_tickets", "DELETE FROM auth_tickets WHERE user_id = ?", user_id)
+    run("oauth_states", "DELETE FROM oauth_states WHERE user_id = ?", user_id)
+    db.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
 
 class EmailRequest(BaseModel):
@@ -440,10 +480,11 @@ def report_setup(env_files):
 
 def register(app, get_db, get_current_user, create_token, db_path):
     env_files = load_env_files()
-    # Password signup remains in main.py; this module owns password login.
+    # Fail early, with a clear message, if the old routes are still in main.py
     existing = {(m, r.path) for r in app.routes for m in (getattr(r, "methods", None) or ())}
-    if ("POST", "/login") in existing:
-        raise RuntimeError("Delete the old POST /login route from main.py: accounts.py replaces it.")
+    for method, path in (("POST", "/login"), ("POST", "/signup")):
+        if (method, path) in existing:
+            raise RuntimeError(f"Delete the old {method} {path} route from main.py: accounts.py replaces it.")
     init_tables(db_path)
     report_setup(env_files)
 
@@ -594,6 +635,26 @@ def register(app, get_db, get_current_user, create_token, db_path):
             "username": row["username"], "email": row["email"], "email_verified": bool(row["email_verified"]),
             "has_password": bool(row["has_password"]), "google_linked": linked is not None,
         }
+
+    # ---------- Delete the account (permanent) ----------
+    @app.post("/me/delete")
+    def delete_account(
+        body: DeleteAccount,
+        user: dict = Depends(get_current_user),
+        db: sqlite3.Connection = Depends(get_db),
+    ):
+        row = db.execute(
+            "SELECT username, password_hash, has_password FROM users WHERE id = ?", (user["id"],)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Account not found")
+        if body.username.strip() != row["username"]:
+            raise HTTPException(status_code=400, detail="Type your username exactly to confirm.")
+        if row["has_password"] and not (body.password and verify_password(body.password, row["password_hash"])):
+            raise HTTPException(status_code=400, detail="That password isn't right.")
+        erase_user(db, user["id"])
+        db.commit()
+        return {"message": "Your account has been deleted."}
 
     # ---------- Forgot password (not logged in): email a code, then set a new password ----------
     @app.post("/auth/password-reset/request")

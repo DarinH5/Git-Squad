@@ -1,21 +1,22 @@
 import streamlit as st
 
 import api
-from components import THEMES, show_recovery_code
+from components import THEMES, mascot_error, show_recovery_code
 
 st.title("Your profile")
 st.caption("Your shopping preferences help the recommendation agents find products that fit you.")
 
 response = api.get_profile()
 if not response.ok:
-    st.error("Couldn't load your profile.")
+    mascot_error("Couldn't load your profile.")
     st.stop()
 profile = response.json()
 
 with st.form("shopping_profile"):
     st.subheader("About you")
+    current_theme = profile.get("theme")
     theme = st.selectbox("App theme", THEMES,
-                         index=THEMES.index(profile.get("theme", "Cream")))
+                         index=THEMES.index(current_theme) if current_theme in THEMES else 0)
     display_name = st.text_input("Display name", value=profile.get("display_name") or "")
     interests = st.text_area("Interests and shopping needs", value=profile.get("interests") or "",
                              placeholder="e.g. college student, hiking, gaming, home office")
@@ -58,14 +59,14 @@ if saved:
             profile_notes=profile_notes,
         )
         if updated.ok:
+            # Switch the whole site to the saved theme (app.py repaints it on the rerun below)
             st.session_state.app_theme = theme
             st.session_state.saved_theme = theme
             st.session_state.theme_selector = theme
-            st.session_state.theme_user = st.session_state.get("username")
             st.success("Your shopping profile has been saved. New recommendations will use these preferences.")
             st.rerun()
         else:
-            st.error(updated.json().get("detail", "Could not save your profile."))
+            mascot_error(updated.json().get("detail", "Could not save your profile."))
 
 st.divider()
 st.subheader("Account security")
@@ -97,4 +98,42 @@ else:
                 st.session_state.recovery_to_show = result
                 st.rerun()
             else:
-                st.error(result)
+                mascot_error(result)
+
+st.subheader("Delete account")
+try:  # a keyed box lets the CSS below give it a red outline
+    danger_box = st.container(border=True, key="danger_zone")
+except TypeError:  # older Streamlit: same box, no red outline
+    danger_box = st.container(border=True)
+with danger_box:
+    st.markdown("<style>.stApp [class*=\"st-key-danger_zone\"] { border-color: #C0392B !important; }</style>",
+                unsafe_allow_html=True)
+    st.write("Permanently delete your account and everything in it. This can't be undone.")
+    st.caption("Your saved searches and preferences are erased. Collections you own are deleted, including for "
+               "anyone you shared them with. You'll be removed from collections that belong to other people.")
+    with st.popover("Delete my account", icon=":material/delete:"):
+        username = st.session_state.get("username", "")
+        try:
+            account = api.get("/me/account")
+            has_password = account.json().get("has_password", True) if account.ok else True
+        except Exception:
+            has_password = True
+        st.write(f"This will permanently delete **{username}**.")
+        with st.form("delete_account_form"):
+            typed = st.text_input(f"Type {username} to confirm")
+            password = st.text_input("Your password", type="password") if has_password else None
+            go = st.form_submit_button("Permanently delete my account", type="primary")
+        if go:
+            resp = api.post("/me/delete", body={"username": typed, "password": password})
+            if resp.ok:
+                api.logout()  # forget the session, then the app shows the login page
+                st.rerun()
+            elif resp.status_code == 404:
+                mascot_error("Your backend doesn't support deleting accounts yet. Replace backend/accounts.py "
+                             "and restart it.")
+            else:
+                try:
+                    detail = resp.json().get("detail", "Couldn't delete the account.")
+                except ValueError:
+                    detail = "Couldn't delete the account."
+                mascot_error(detail if isinstance(detail, str) else "Couldn't delete the account.")

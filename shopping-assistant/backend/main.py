@@ -24,14 +24,7 @@ except ImportError:
     genai = None
     errors = None
 
-try:
-    from .ai import interpret_intent
-    from .advanced_intent import analyze_shopping_request, build_gemini_prompt, merge_llm_interpretation, explain_plan
-    from .recommendations import rank_products_for_request, summarize_recommendations
-except ImportError:
-    from ai import interpret_intent
-    from advanced_intent import analyze_shopping_request, build_gemini_prompt, merge_llm_interpretation, explain_plan
-    from recommendations import rank_products_for_request, summarize_recommendations
+from agent_pipeline import personalize_products, run_pipeline
 
 try:
     from .ebay_service import EbayAPIError, ebay_is_configured, search_ebay_products
@@ -118,7 +111,7 @@ def init_db():
             "interests": "TEXT NOT NULL DEFAULT ''",
             "preferred_retailers": "TEXT NOT NULL DEFAULT '[]'",
             "profile_notes": "TEXT NOT NULL DEFAULT ''",
-            "theme": "TEXT NOT NULL DEFAULT 'Cream'",
+            "theme": "TEXT NOT NULL DEFAULT 'Dark'",
         }
         for column, definition in profile_columns.items():
             if column not in user_columns:
@@ -243,7 +236,7 @@ class ProfileUpdate(BaseModel):
     interests: Optional[str] = Field(default=None, max_length=500)
     preferred_retailers: Optional[list[str]] = Field(default=None, max_length=30)
     profile_notes: Optional[str] = Field(default=None, max_length=500)
-    theme: Optional[str] = Field(default=None, pattern="^(Cream|Light|Dark|UT Knoxville)$")
+    theme: Optional[str] = Field(default=None, pattern="^(Cream|Light|Dark|UT Knoxville|Christmas|Persona 5|Synthwave)$")
 
 
 # ---------- Auth helpers ----------
@@ -412,97 +405,9 @@ def get_shopping_profile(db, user_id):
     return data
 
 
-def personalize_products(products, profile):
-    """Apply explainable profile signals without hiding otherwise relevant matches."""
-    preferred_categories = {x.casefold() for x in profile.get("preferred_categories", [])}
-    preferred_brands = {x.casefold() for x in profile.get("preferred_brands", [])}
-    avoided_brands = {x.casefold() for x in profile.get("avoided_brands", [])}
-    preferred_retailers = {x.casefold() for x in profile.get("preferred_retailers", [])}
-    interest_terms = [x.casefold() for x in re.findall(r"[A-Za-z0-9]+", " ".join([
-        profile.get("interests", ""), profile.get("profile_notes", "")
-    ])) if len(x) > 3]
-    low, high = profile.get("budget_min"), profile.get("budget_max")
-    for product in products:
-        score, reasons = 0, []
-        category = str(product.get("category") or "").casefold()
-        brand = str(product.get("brand") or "").casefold()
-        retailer = str(product.get("retailer") or "").casefold()
-        price = product.get("price")
-        if category and category in preferred_categories:
-            score += 12
-            reasons.append("Matches a category in your profile")
-        if brand and brand in preferred_brands:
-            score += 15
-            reasons.append("From one of your preferred brands")
-        if brand and brand in avoided_brands:
-            score -= 25
-            reasons.append("Brand is on your avoid list")
-        if retailer and any(retailer == x or retailer.endswith("." + x) for x in preferred_retailers):
-            score += 8
-            reasons.append("Matches a preferred retailer")
-        if price is not None and high is not None:
-            if price <= high:
-                score += 8
-                reasons.append("Within your saved budget")
-            else:
-                score -= 12
-                reasons.append("Above your saved maximum budget")
-        if price is not None and low is not None and price < low:
-            score -= 2
-        searchable = " ".join(str(product.get(k) or "") for k in ("title", "description", "category", "brand")).casefold()
-        matched_interests = [term for term in set(interest_terms) if term in searchable]
-        if matched_interests:
-            score += min(8, len(matched_interests) * 2)
-            reasons.append("Matches interests in your profile")
-        product["personalization_score"] = score
-        product["personalization_reasons"] = reasons
-        rating = product.get("rating") or 0
-        product["recommendation_score"] = max(
-            0, min(100, int(rating * 10 + score))
-        )
-    products.sort(key=lambda x: (x.get("personalization_score", 0), x.get("rating") or 0), reverse=True)
-    return products
-
-
 @app.get("/me/preferences")
 def get_preferences(user: dict = Depends(get_current_user), db: sqlite3.Connection = Depends(get_db)):
     return get_shopping_profile(db, user["id"])
-
-
-@app.post("/signup", status_code=201)
-def signup(body: SignupRequest, db: sqlite3.Connection = Depends(get_db)):
-    """Create a password account and return its one-time recovery code."""
-    ensure_bcrypt_safe(body.password)
-    username = body.username.strip()
-    if len(username) < 3:
-        raise HTTPException(status_code=422, detail="Username must contain at least 3 non-space characters")
-    if db.execute(
-        "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)
-    ).fetchone():
-        raise HTTPException(status_code=409, detail="That username is taken")
-
-    recovery_code = new_recovery_code()
-    password_hash = hash_password(body.password)
-    recovery_hash = hash_recovery_code(recovery_code)
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        if db.execute(
-            "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)
-        ).fetchone():
-            raise HTTPException(status_code=409, detail="That username is taken")
-        db.execute(
-            "INSERT INTO users (username, password_hash, recovery_hash) VALUES (?, ?, ?)",
-            (username, password_hash, recovery_hash),
-        )
-        db.commit()
-    except HTTPException:
-        db.rollback()
-        raise
-    except sqlite3.IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="That username is taken") from exc
-
-    return {"message": "Account created", "recovery_code": recovery_code}
 
 
 # Change password while logged in. Needs the current password, so a stolen session can't lock you out.
@@ -631,20 +536,33 @@ def parse_search(q: str):
     return words, shown, lo, hi
 
 
-def search_products(db, q="", min_price=None, max_price=None, category=None, limit=12):
-    """The one place that searches the products table. Used by /search and by the AI agent."""
+def search_products(db, q="", min_price=None, max_price=None, category=None, limit=12, match="all"):
+    """The one place that searches the products table. Used by /search and by the shopping agent.
+
+    match="all": every word must appear somewhere (title, description, category, brand).
+    match="any": at least one word must appear; products matching more words come first.
+    """
     words, shown, parsed_lo, parsed_hi = parse_search(q)
     # Explicit parameters (from the Browse page filters) win over prices typed in the text
     lo = min_price if min_price is not None else parsed_lo
     hi = max_price if max_price is not None else parsed_hi
 
+    one_word = "(title LIKE ? OR description LIKE ? OR category LIKE ? OR brand LIKE ?)"
     sql = "SELECT * FROM products WHERE 1=1"
     args = []
-    # Every word must appear somewhere (title, description, category, brand)
-    for word in words:
-        like = f"%{word}%"
-        sql += " AND (title LIKE ? OR description LIKE ? OR category LIKE ? OR brand LIKE ?)"
-        args += [like, like, like, like]
+    order_args = []
+    order_by = "rating DESC"
+    if match == "any" and words:
+        sql += " AND (" + " OR ".join([one_word] * len(words)) + ")"
+        for word in words:
+            args += [f"%{word}%"] * 4
+        order_by = " + ".join(f"CASE WHEN {one_word} THEN 1 ELSE 0 END" for _ in words) + " DESC, rating DESC"
+        for word in words:
+            order_args += [f"%{word}%"] * 4
+    else:
+        for word in words:
+            sql += f" AND {one_word}"
+            args += [f"%{word}%"] * 4
     if lo is not None:
         sql += " AND price >= ?"
         args.append(lo)
@@ -654,7 +572,8 @@ def search_products(db, q="", min_price=None, max_price=None, category=None, lim
     if category:
         sql += " AND category = ?"
         args.append(category)
-    sql += " ORDER BY rating DESC LIMIT ?"
+    sql += f" ORDER BY {order_by} LIMIT ?"
+    args += order_args
     args.append(min(limit, 50))
     rows = db.execute(sql, args).fetchall()
     return {
@@ -662,28 +581,6 @@ def search_products(db, q="", min_price=None, max_price=None, category=None, lim
         "applied": {"text": " ".join(shown), "min_price": lo, "max_price": hi},
         "results": [dict(r) for r in rows],
     }
-
-def interpret_search_query(query, categories):
-    """Use Gemini when configured; deterministic parsing is the reliable fallback."""
-    local = interpret_intent(query, categories)
-    if gemini_client is None:
-        return local
-    prompt = build_gemini_prompt(query, categories, local)
-    try:
-        response = gemini_client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-            contents=prompt,
-            config={"response_mime_type": "application/json"},
-        )
-        parsed = json.loads(response.text or "{}")
-        result = merge_llm_interpretation(local, parsed, categories)
-        result["explanation"] = result.get("explanation") or explain_plan(result)
-        return result
-    except Exception:
-        # Provider outages, malformed JSON, and rate limits must not break shopping.
-        return local
-
-
 
 def save_ebay_products(db, products):
     """Upsert eBay or mock listings while retaining stable SQLite IDs."""
@@ -753,7 +650,7 @@ def save_ebay_products(db, products):
 
 
 def retrieve_products(db, query="", min_price=None, max_price=None,
-                      category=None, limit=12):
+                      category=None, limit=12, match="all"):
     """Retrieve products from eBay or mock mode, falling back to SQLite."""
 
     if ebay_is_configured():
@@ -786,7 +683,7 @@ def retrieve_products(db, query="", min_price=None, max_price=None,
             print(f"eBay search unavailable; using local catalog: {exc}")
 
     local = search_products(
-        db, query, min_price, max_price, category, limit
+        db, query, min_price, max_price, category, limit, match
     )
 
     return local["results"], "local"
@@ -815,7 +712,7 @@ def search(
     db: sqlite3.Connection = Depends(get_db),
 ):
     profile = get_shopping_profile(db, user["id"])
-    _, _, query_min, query_max = parse_search(q)
+    query_words, _, query_min, query_max = parse_search(q)
     effective_min = min_price if min_price is not None else (query_min if query_min is not None else profile.get("budget_min"))
     effective_max = max_price if max_price is not None else (query_max if query_max is not None else profile.get("budget_max"))
     products, source = retrieve_products(db, q, effective_min, effective_max, category, limit)
@@ -823,7 +720,7 @@ def search(
         "query": q,
         "applied": {"min_price": effective_min, "max_price": effective_max, "category": category},
         "source": source,
-        "results": personalize_products(products, profile),
+        "results": personalize_products(products, profile, query_words=query_words),
     }
 
 
@@ -832,93 +729,29 @@ def categories(user: dict = Depends(get_current_user), db: sqlite3.Connection = 
     rows = db.execute("SELECT DISTINCT category FROM products ORDER BY category").fetchall()
     return [r["category"] for r in rows]
 
+def run_agent(query: str, limit: int, user: dict, db: sqlite3.Connection):
+    """Shared by /agents/shop (the Home page) and /ai-search. All the logic is in agent_pipeline.py."""
+    category_rows = db.execute("SELECT DISTINCT category FROM products ORDER BY category").fetchall()
+    known_categories = [r["category"] for r in category_rows if r["category"]]
+    profile = get_shopping_profile(db, user["id"])
+
+    def retrieve(q, lo, hi, category, pool, match="all"):
+        return retrieve_products(db, q, lo, hi, category, pool, match=match)
+
+    return run_pipeline(
+        query=query, limit=limit, profile=profile, categories=known_categories,
+        retrieve=retrieve, parse_query=parse_search,
+        client=gemini_client, model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
+    )
+
+
 @app.post("/ai-search")
 def ai_search(
     body: AISearchRequest,
     user: dict = Depends(get_current_user),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    # Get categories from the database
-    category_rows = db.execute(
-        "SELECT DISTINCT category FROM products ORDER BY category"
-    ).fetchall()
-
-    categories = [
-        row["category"]
-        for row in category_rows
-        if row["category"]
-    ]
-
-    # Ask Gemini to interpret the request
-    filters = interpret_search_query(body.query, categories)
-
-    keywords = filters.get("keywords", "")
-    category = filters.get("category")
-    min_price = filters.get("min_price")
-    max_price = filters.get("max_price")
-
-    # Validate Gemini's returned values
-    if not isinstance(keywords, str):
-        raise HTTPException(
-            status_code=502,
-            detail="Invalid keywords returned by Gemini."
-        )
-
-    if category not in categories:
-        category = None
-
-    try:
-        min_price = float(min_price) if min_price is not None else None
-        max_price = float(max_price) if max_price is not None else None
-    except (ValueError, TypeError):
-        raise HTTPException(
-            status_code=502,
-            detail="Invalid price filters returned by Gemini."
-        )
-
-    if (
-        (min_price is not None and min_price < 0)
-        or (max_price is not None and max_price < 0)
-        or (
-            min_price is not None
-            and max_price is not None
-            and min_price > max_price
-        )
-    ):
-        raise HTTPException(
-            status_code=502,
-            detail="Gemini returned an invalid price range."
-        )
-
-    effective_limit = min(body.limit, max(1, int(filters.get("requested_count") or body.limit)))
-    products, source = retrieve_products(
-        db=db, query=keywords, min_price=min_price, max_price=max_price,
-        category=category, limit=effective_limit
-    )
-
-    profile = get_shopping_profile(db, user["id"])
-    ranked = personalize_products(products, profile)
-    ranked = rank_products_for_request(ranked, filters, effective_limit)
-    return {
-        "query": body.query,
-        "interpretation": filters.get("explanation", ""),
-        "source": source,
-        "applied": {
-            "keywords": keywords,
-            "min_price": min_price,
-            "max_price": max_price,
-            "category": category
-        },
-        "intent": filters,
-        "recommendation_summary": summarize_recommendations(ranked),
-        "agents": [
-            {"name": "Shopping Intent Agent", "status": "complete", "task": "Extracted product keywords, constraints, priorities, and preferences."},
-            {"name": "Profile Agent", "status": "complete", "task": "Applied saved shopping preferences."},
-            {"name": "Recommendation Agent", "status": "complete", "task": "Ranked matching products and generated explanations."}
-        ],
-        "personalized": bool(any(profile.get(k) for k in ("preferred_categories", "preferred_brands", "avoided_brands", "budget_min", "budget_max", "preferred_retailers", "interests", "profile_notes"))),
-        "results": ranked
-    }
+    return run_agent(body.query, body.limit, user, db)
 
 
 @app.post("/agents/shop")
@@ -927,57 +760,8 @@ def agent_shop(
     user: dict = Depends(get_current_user),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    """Orchestrated shopping workflow: interpret -> retrieve -> personalize -> recommend."""
-    category_rows = db.execute("SELECT DISTINCT category FROM products ORDER BY category").fetchall()
-    categories = [r["category"] for r in category_rows if r["category"]]
-    profile = get_shopping_profile(db, user["id"])
-    filters = interpret_intent(body.query, categories)
-    if gemini_client:
-        try:
-            filters = interpret_search_query(body.query, categories)
-            keywords = filters.get("keywords") if isinstance(filters.get("keywords"), str) else body.query
-            category = filters.get("category") if filters.get("category") in categories else None
-            try:
-                low = float(filters["min_price"]) if filters.get("min_price") is not None else None
-                high = float(filters["max_price"]) if filters.get("max_price") is not None else None
-            except (ValueError, TypeError):
-                low, high = None, None
-            explanation = filters.get("explanation") or "I interpreted your request and ranked products using your preferences."
-        except HTTPException:
-            words, shown, low, high = parse_search(body.query)
-            keywords = " ".join(shown) or body.query
-            category = None
-            explanation = "Gemini was unavailable, so I used the built-in shopping intent parser and your saved preferences."
-    else:
-        keywords = filters.get("keywords") or body.query
-        low, high = filters.get("min_price"), filters.get("max_price")
-        category = filters.get("category") if filters.get("category") in categories else None
-        explanation = filters.get("explanation") or "I used the built-in shopping intent parser and your saved preferences. Add a Gemini API key to enable LLM-assisted interpretation."
-    if profile.get("budget_min") is not None:
-        low = max(low or 0, profile["budget_min"])
-    if profile.get("budget_max") is not None:
-        high = min(high, profile["budget_max"]) if high is not None else profile["budget_max"]
-    effective_limit = min(body.limit, max(1, int(filters.get("requested_count") or body.limit)))
-    products, source = retrieve_products(db, keywords, low, high, category, effective_limit)
-    ranked = personalize_products(products, profile)
-    ranked = rank_products_for_request(ranked, filters, effective_limit)
-    active = any(profile.get(k) for k in ("preferred_categories", "preferred_brands", "avoided_brands", "preferred_retailers", "budget_min", "budget_max", "interests", "profile_notes"))
-    return {
-        "query": body.query,
-        "interpretation": explanation,
-        "source": source,
-        "applied": {"keywords": keywords, "min_price": low, "max_price": high, "category": category},
-        "intent": filters,
-        "recommendation_summary": summarize_recommendations(ranked),
-        "personalized": active,
-        "agents": [
-            {"name": "Intent Agent", "status": "complete", "task": "Extracted product type, budget, hard requirements, preferences, exclusions, and shopping goal."},
-            {"name": "Profile Agent", "status": "complete", "task": "Applied the user's saved preferences." if active else "No saved preferences yet; used request details only."},
-            {"name": "Product Research Agent", "status": "complete", "task": "Retrieved matching products from the catalog."},
-            {"name": "Ranking Agent", "status": "complete", "task": "Ranked products using request fit, product evidence, and explainable profile signals."}
-        ],
-        "results": ranked
-    }
+    """Orchestrated shopping workflow: interpret -> retrieve -> personalize -> re-rank."""
+    return run_agent(body.query, body.limit, user, db)
 
 
 # ---------- Saved searches ----------
@@ -1014,20 +798,9 @@ def delete_saved_search(search_id: int, user: dict = Depends(get_current_user),
 
 # ---------- Shared projects ----------
 # The sharing module owns every /projects route, including membership and permissions.
-# The module may be named sharing.py or shopping.py in the local project.
-try:
-    from . import sharing as project_sharing
-except ImportError:
-    try:
-        import sharing as project_sharing
-    except ImportError:
-        import shopping as project_sharing
+import sharing
 
-project_sharing.register(app, get_db, get_current_user, DB_PATH)
+sharing.register(app, get_db, get_current_user, DB_PATH)
 
-try:
-    from . import accounts
-except ImportError:
-    import accounts
-
+import accounts
 accounts.register(app, get_db, get_current_user, create_token, DB_PATH)

@@ -24,6 +24,10 @@ class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=50)
 
 
+class NoteUpdate(BaseModel):
+    note: str = Field(default="", max_length=500)  # empty text clears the note
+
+
 class InviteRequest(BaseModel):
     username: str = Field(min_length=1, max_length=32)
 
@@ -54,6 +58,11 @@ def init_tables(db_path):
         for column in ("claimed_at", "purchased_at"):
             if column not in columns:
                 conn.execute(f"ALTER TABLE project_items ADD COLUMN {column} TEXT")
+        # Notes: one shared note per item, plus who last edited it
+        if "note" not in columns:
+            conn.execute("ALTER TABLE project_items ADD COLUMN note TEXT")
+        if "note_by" not in columns:
+            conn.execute("ALTER TABLE project_items ADD COLUMN note_by INTEGER REFERENCES users(id)")
 
 
 def get_access(db, project_id, user_id):
@@ -192,11 +201,12 @@ def register(app, get_db, get_current_user, db_path):
         project, role = get_access(db, project_id, user["id"])
         rows = db.execute(
             "SELECT p.*, u.username AS added_by, cu.username AS claimed_by, pu.username AS purchased_by, "
-            "pi.claimed_at, pi.purchased_at "
+            "pi.claimed_at, pi.purchased_at, pi.note, nu.username AS note_by "
             "FROM project_items pi JOIN products p ON p.id = pi.product_id "
             "LEFT JOIN users u ON u.id = pi.added_by "
             "LEFT JOIN users cu ON cu.id = pi.claimed_by "
             "LEFT JOIN users pu ON pu.id = pi.purchased_by "
+            "LEFT JOIN users nu ON nu.id = pi.note_by "
             "WHERE pi.project_id = ? ORDER BY pi.added_at DESC, pi.rowid DESC",
             (project_id,),
         ).fetchall()
@@ -266,6 +276,25 @@ def register(app, get_db, get_current_user, db_path):
     # ---------- Checklist: "I'll buy this" and "I bought it" ----------
     # Each change is ONE database statement with its condition inside it, so if two people click at the
     # same moment the database lets only one of them win. The other gets a 409 and a message.
+    @app.post("/projects/{project_id}/items/{product_id}/note")
+    def set_item_note(
+        project_id: int,
+        product_id: int,
+        body: NoteUpdate,
+        user: dict = Depends(get_current_user),
+        db: sqlite3.Connection = Depends(get_db),
+    ):
+        _, role = get_access(db, project_id, user["id"])
+        need(role, ("owner", "editor"))
+        item_state(db, project_id, product_id)  # 404 if it isn't in the project
+        note = body.note.strip()
+        db.execute(
+            "UPDATE project_items SET note = ?, note_by = ? WHERE project_id = ? AND product_id = ?",
+            (note or None, user["id"] if note else None, project_id, product_id),
+        )
+        db.commit()
+        return {"note": note or None}
+
     @app.post("/projects/{project_id}/items/{product_id}/claim")
     def claim_item(
         project_id: int,
