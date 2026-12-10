@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import main
+from backend import sharing
 
 
 @pytest.fixture
@@ -18,8 +19,9 @@ def test_db(tmp_path, monkeypatch):
     # Initialize the test database using the real schema.
     main.init_db()
 
-    # Apply the project-sharing schema to this isolated test database.
-    main.sharing.init_tables(str(db_path))
+    # Apply auth and project-sharing schema upgrades to this isolated test database.
+    main.accounts.init_tables(str(db_path))
+    sharing.init_tables(str(db_path))
 
     yield db_path
 

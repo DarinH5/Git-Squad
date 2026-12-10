@@ -43,6 +43,20 @@ def test_duplicate_username(client):
     assert second.status_code == 409
 
 
+def test_duplicate_username_is_case_insensitive(client):
+    first = client.post(
+        "/signup",
+        json={"username": "CaseSensitive", "password": "SecurePass123"},
+    )
+    second = client.post(
+        "/signup",
+        json={"username": "casesensitive", "password": "SecurePass123"},
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+
+
 def test_correct_login(client):
     client.post(
         "/signup",

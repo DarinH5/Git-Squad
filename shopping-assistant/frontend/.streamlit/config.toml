@@ -3,4 +3,6 @@ base = "light"
 backgroundColor = "#F5F0E8"
 secondaryBackgroundColor = "#E8DFD2"
 textColor = "#342D29"
+primaryColor ="#765546"
+secondaryColor ="#87A96B"
 
