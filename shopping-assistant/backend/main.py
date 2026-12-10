@@ -24,7 +24,7 @@ except ImportError:
     genai = None
     errors = None
 
-from agent_pipeline import personalize_products, run_pipeline
+from backend.agent_pipeline import personalize_products, run_pipeline
 
 try:
     from .ebay_service import EbayAPIError, ebay_is_configured, search_ebay_products
