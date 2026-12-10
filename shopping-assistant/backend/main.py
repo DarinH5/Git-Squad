@@ -871,5 +871,5 @@ def delete_saved_search(search_id: int, user: dict = Depends(get_current_user),
 
 
 
-import sharing
+from backend import sharing
 sharing.register(app, get_db, get_current_user, DB_PATH)
